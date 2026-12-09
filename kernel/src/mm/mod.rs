@@ -161,13 +161,73 @@ pub fn runtime_diagnostics() -> Option<crate::arch::memory::RuntimeMemoryDiagnos
     ))
 }
 
-pub fn create_user_address_space() -> Result<AddressSpace, &'static str> {
-    let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
-    let mut physical = PHYSICAL_MEMORY.lock();
-    let pmm = physical
-        .as_mut()
-        .ok_or("physical memory manager is not initialized")?;
-    crate::arch::memory::create_user_address_space(offset, pmm)
+pub struct UserAddressSpace {
+    root: kernel_core::page_tables::OwnedRoot,
+    frames: alloc::vec::Vec<u64>,
+}
+
+impl UserAddressSpace {
+    pub fn new(kernel_space: AddressSpace) -> Result<Self, &'static str> {
+        let offset =
+            (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
+        let mut physical = PHYSICAL_MEMORY.lock();
+        let pmm = physical
+            .as_mut()
+            .ok_or("physical memory manager is not initialized")?;
+        let root = crate::arch::memory::create_user_address_space(offset, pmm, kernel_space)?;
+        Ok(Self {
+            root,
+            frames: alloc::vec::Vec::new(),
+        })
+    }
+
+    pub fn handle(&self) -> AddressSpace {
+        AddressSpace {
+            root: self.root.physical,
+        }
+    }
+
+    pub fn map_page(
+        &mut self,
+        address: u64,
+        writable: bool,
+        executable: bool,
+        initial: &[u8],
+    ) -> Result<(), &'static str> {
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| "user frame tracking allocation failed")?;
+        let offset =
+            (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
+        let mut physical = PHYSICAL_MEMORY.lock();
+        let pmm = physical
+            .as_mut()
+            .ok_or("physical memory manager is not initialized")?;
+        let frame = crate::arch::memory::map_user_page(
+            offset,
+            pmm,
+            self.handle(),
+            address,
+            writable,
+            executable,
+            initial,
+        )?;
+        self.frames.push(frame);
+        Ok(())
+    }
+}
+
+impl Drop for UserAddressSpace {
+    fn drop(&mut self) {
+        let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).expect("physical memory is initialized");
+        let mut physical = PHYSICAL_MEMORY.lock();
+        let pmm = physical.as_mut().expect("physical memory is initialized");
+        crate::arch::memory::destroy_user_address_space(offset, pmm, self.root);
+        for &frame in &self.frames {
+            pmm.free_pages(frame, 1)
+                .expect("process owned every user frame");
+        }
+    }
 }
 
 pub fn activate_address_space(address_space: AddressSpace) -> Result<(), &'static str> {
@@ -178,29 +238,6 @@ pub fn active_address_space() -> AddressSpace {
     AddressSpace {
         root: crate::arch::memory::active_root(),
     }
-}
-
-pub fn map_user_page(
-    address_space: AddressSpace,
-    virtual_address: u64,
-    writable: bool,
-    executable: bool,
-    initial: &[u8],
-) -> Result<u64, &'static str> {
-    let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
-    let mut physical = PHYSICAL_MEMORY.lock();
-    let pmm = physical
-        .as_mut()
-        .ok_or("physical memory manager is not initialized")?;
-    crate::arch::memory::map_user_page(
-        offset,
-        pmm,
-        address_space,
-        virtual_address,
-        writable,
-        executable,
-        initial,
-    )
 }
 
 pub fn validate_user_range(

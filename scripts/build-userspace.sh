@@ -17,6 +17,13 @@ if [[ "$mode" == smoke ]]; then
     -mno-red-zone -c userspace/bootstrap/init.S -o "$out/init.o"
   "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld -o "$out/init" "$out/init.o"
   binaries+=(--init "$out/init")
+  for fault in illegal divide page; do
+    "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"FAULT_${fault}" \
+      -c userspace/bootstrap/fault.S -o "$out/fault-$fault.o"
+    "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld \
+      -o "$out/fault-$fault" "$out/fault-$fault.o"
+    binaries+=(--binary "fault-$fault" "$out/fault-$fault")
+  done
 else
   gui="${GENERIC_GUI_ELF:-}"
   if [[ -z "$gui" && ( -n "${GENERIC_GUI_ROOT:-}" || -f ../generic-gui/Cargo.toml || -f .deps/generic-gui/Cargo.toml ) ]]; then

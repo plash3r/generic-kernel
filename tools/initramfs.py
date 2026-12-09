@@ -25,12 +25,18 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--init", type=Path)
     parser.add_argument("--gui", type=Path)
+    parser.add_argument("--binary", nargs=2, action="append", default=[], metavar=("NAME", "ELF"))
     args = parser.parse_args()
 
     entries = list(records(args.root, args.root))
     for name, source in [("bin/init", args.init), ("bin/generic-gui", args.gui)]:
         if source is not None:
             entries.append((name, 1, source.read_bytes()))
+
+    for name, source in args.binary:
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise ValueError(f"invalid binary name: {name}")
+        entries.append((f"bin/{name}", 1, Path(source).read_bytes()))
 
     archive = bytearray(b"GIR1")
     names = set()

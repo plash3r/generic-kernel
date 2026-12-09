@@ -244,6 +244,10 @@ if b"GENERIC USER: /bin/init via validated write syscall" not in output:
     sys.exit(f"userspace pointer/write syscall smoke FAILED; see build/{log_name}")
 if b"[ok] userspace ELF /bin/init:" not in output or b"CPL3" not in output:
     sys.exit(f"userspace ELF/ring3 smoke FAILED; see build/{log_name}")
+if b"[ok] user exceptions isolated:" not in output:
+    sys.exit(f"user exception isolation smoke FAILED; see build/{log_name}")
+if b"[ok] process released user pages and page tables" not in output:
+    sys.exit(f"process memory reclamation smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:

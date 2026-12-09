@@ -1,4 +1,4 @@
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel_core::{elf::ElfImage, PAGE_SIZE};
 use spin::Mutex;
@@ -20,13 +20,13 @@ enum FdKind {
     Stderr,
 }
 
-#[derive(Clone, Debug)]
 struct Process {
     pid: u64,
     name: String,
     state: ProcessState,
     entry: u64,
     cr3: u64,
+    address_space: Option<crate::mm::UserAddressSpace>,
     stack_top: u64,
     fds: [Option<FdKind>; 3],
     exit_code: Option<u64>,
@@ -71,15 +71,18 @@ pub fn init_probe() {
     let image = ElfImage::parse(&bytes).expect("invalid /bin/init ELF");
 
     let kernel_space = crate::mm::active_address_space();
-    let process_space =
-        crate::mm::create_user_address_space().expect("failed to create /bin/init address space");
+    let physical_before = crate::mm::stats().physical_free;
+    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space)
+        .expect("failed to create /bin/init address space");
+    let process_root = process_space.handle().root;
     assert_ne!(
-        kernel_space.root, process_space.root,
+        kernel_space.root, process_root,
         "userspace process reused the kernel CR3"
     );
 
-    load_image(&image, process_space).expect("failed to map /bin/init");
-    crate::mm::map_user_page(process_space, USER_STACK_BASE, true, false, &[])
+    load_image(&image, &mut process_space).expect("failed to map /bin/init");
+    process_space
+        .map_page(USER_STACK_BASE, true, false, &[])
         .expect("failed to map userspace stack");
     let stack_top = USER_STACK_BASE + PAGE_SIZE;
 
@@ -91,7 +94,8 @@ pub fn init_probe() {
             name: String::from("/bin/init"),
             state: ProcessState::Ready,
             entry: image.entry(),
-            cr3: process_space.root,
+            cr3: process_root,
+            address_space: Some(process_space),
             stack_top,
             fds: [
                 Some(FdKind::Stdin),
@@ -132,13 +136,15 @@ pub fn init_probe() {
         "userspace init syscall path failed"
     );
 
+    assert_eq!(crate::mm::stats().physical_free, physical_before);
     PROBE_OK.store(true, Ordering::SeqCst);
 
+    crate::log!("[ok] process released user pages and page tables\n");
     let user = crate::arch::user::diagnostics();
     crate::log!(
         "[ok] process address space: kernel CR3={:#x}, pid1 CR3={:#x}, private page-table tree\n",
         kernel_space.root,
-        process_space.root
+        process_root
     );
     crate::log!(
         "[ok] userspace scheduler task: pid={} task={} ready->running->exited\n",
@@ -172,20 +178,25 @@ fn run_init_process() {
         (
             process.entry,
             process.stack_top,
-            crate::mm::AddressSpace { root: process.cr3 },
+            process
+                .address_space
+                .take()
+                .expect("process owns its address space"),
         )
     };
 
     let kernel_space = crate::mm::active_address_space();
-    crate::mm::activate_address_space(process_space).expect("failed to activate process CR3");
-    assert_eq!(crate::mm::active_address_space(), process_space);
+    crate::mm::activate_address_space(process_space.handle())
+        .expect("failed to activate process CR3");
+    assert_eq!(crate::mm::active_address_space(), process_space.handle());
     CURRENT_PID.store(pid, Ordering::SeqCst);
 
-    let exit = crate::arch::user::enter(entry, stack_top);
+    let exit = crate::arch::user::enter(entry, stack_top).status();
 
     CURRENT_PID.store(0, Ordering::SeqCst);
     crate::mm::activate_address_space(kernel_space).expect("failed to restore kernel CR3");
     assert_eq!(crate::mm::active_address_space(), kernel_space);
+    drop(process_space);
 
     {
         let mut processes = PROCESSES.lock();
@@ -201,26 +212,48 @@ fn run_init_process() {
 }
 
 pub fn launch_graphical_shell() -> Result<u64, &'static str> {
-    const GUI_STACK_TOP: u64 = 0x0000_0000_0400_0000;
-    const GUI_STACK_PAGES: u64 = 16;
+    crate::arch::input::drain();
+    run_program("/bin/generic-gui", 16).map(crate::arch::user::Exit::status)
+}
 
-    let bytes = crate::vfs::read_file("/bin/generic-gui")
-        .map_err(|_| "/bin/generic-gui is not present in initramfs")?;
-    let image = ElfImage::parse(&bytes).map_err(|_| "invalid /bin/generic-gui ELF")?;
+#[cfg(feature = "smoke")]
+pub fn fault_smoke_test() {
+    use crate::arch::user::{Exit, Fault};
+
+    let free = crate::mm::stats().physical_free;
+    for (path, expected) in [
+        ("/bin/fault-illegal", Fault::IllegalInstruction),
+        ("/bin/fault-divide", Fault::Arithmetic),
+        ("/bin/fault-page", Fault::MemoryAccess),
+    ] {
+        assert_eq!(run_program(path, 1), Ok(Exit::Fault(expected)));
+        assert_eq!(crate::mm::stats().physical_free, free);
+    }
+    assert!(matches!(run_program("/bin/init", 1), Ok(Exit::Status(1..))));
+    assert_eq!(crate::mm::stats().physical_free, free);
+    crate::log!("[ok] user exceptions isolated: invalid opcode, divide, page fault\n");
+}
+
+fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, &'static str> {
+    const STACK_TOP: u64 = 0x0000_0000_0400_0000;
+
+    let bytes = crate::vfs::read_file(path).map_err(|_| "could not read userspace program")?;
+    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
 
     let kernel_space = crate::mm::active_address_space();
-    let process_space = crate::mm::create_user_address_space()
-        .map_err(|_| "failed to create graphical shell address space")?;
-    if process_space.root == kernel_space.root {
+    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space)?;
+    let process_root = process_space.handle().root;
+    if process_root == kernel_space.root {
         return Err("graphical shell reused the kernel CR3");
     }
 
-    load_image(&image, process_space).map_err(|_| "failed to map graphical shell ELF")?;
-    for page in 0..GUI_STACK_PAGES {
-        let address = GUI_STACK_TOP
+    load_image(&image, &mut process_space)?;
+    for page in 0..stack_pages {
+        let address = STACK_TOP
             .checked_sub((page + 1) * PAGE_SIZE)
             .ok_or("graphical shell stack address underflow")?;
-        crate::mm::map_user_page(process_space, address, true, false, &[])
+        process_space
+            .map_page(address, true, false, &[])
             .map_err(|_| "failed to map graphical shell stack")?;
     }
 
@@ -229,11 +262,12 @@ pub fn launch_graphical_shell() -> Result<u64, &'static str> {
         let mut processes = PROCESSES.lock();
         processes.push(Process {
             pid,
-            name: String::from("/bin/generic-gui"),
+            name: String::from(path),
             state: ProcessState::Ready,
             entry: image.entry(),
-            cr3: process_space.root,
-            stack_top: GUI_STACK_TOP,
+            cr3: process_root,
+            address_space: None,
+            stack_top: STACK_TOP,
             fds: [
                 Some(FdKind::Stdin),
                 Some(FdKind::Stdout),
@@ -248,23 +282,25 @@ pub fn launch_graphical_shell() -> Result<u64, &'static str> {
         process.state = ProcessState::Running;
     }
 
-    crate::arch::input::drain();
-    crate::mm::activate_address_space(process_space)
+    crate::mm::activate_address_space(process_space.handle())
         .map_err(|_| "failed to activate graphical shell CR3")?;
     CURRENT_PID.store(pid, Ordering::SeqCst);
 
-    crate::log!(
-        "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
-        pid,
-        image.entry(),
-        process_space.root
-    );
+    if path == "/bin/generic-gui" {
+        crate::log!(
+            "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
+            pid,
+            image.entry(),
+            process_root
+        );
+    }
 
-    let exit = crate::arch::user::enter(image.entry(), GUI_STACK_TOP);
+    let exit = crate::arch::user::enter(image.entry(), STACK_TOP);
 
     CURRENT_PID.store(0, Ordering::SeqCst);
     crate::mm::activate_address_space(kernel_space)
-        .map_err(|_| "failed to restore kernel CR3 after graphical shell")?;
+        .expect("failed to restore kernel CR3 after graphical shell");
+    drop(process_space);
 
     {
         let mut processes = PROCESSES.lock();
@@ -273,9 +309,9 @@ pub fn launch_graphical_shell() -> Result<u64, &'static str> {
             .find(|process| process.pid == pid)
             .ok_or("graphical shell process disappeared after exit")?;
         process.state = ProcessState::Exited;
-        process.exit_code = Some(exit);
+        process.exit_code = Some(exit.status());
     }
-    LAST_EXIT.store(exit, Ordering::SeqCst);
+    LAST_EXIT.store(exit.status(), Ordering::SeqCst);
     Ok(exit)
 }
 
@@ -342,7 +378,7 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, &'static str> {
 
 fn load_image(
     image: &ElfImage<'_>,
-    address_space: crate::mm::AddressSpace,
+    address_space: &mut crate::mm::UserAddressSpace,
 ) -> Result<(), &'static str> {
     if image.entry() >= USER_LIMIT {
         return Err("ELF entry is outside userspace");
@@ -372,7 +408,7 @@ fn load_image(
 
         let mut page_address = page_start;
         while page_address < page_end {
-            let mut initial = vec![0u8; PAGE_SIZE as usize];
+            let mut initial = [0u8; PAGE_SIZE as usize];
             let copy_start = page_address.max(segment.virtual_address);
             let copy_end = (page_address + PAGE_SIZE).min(file_end);
 
@@ -384,13 +420,7 @@ fn load_image(
                     .copy_from_slice(&segment.file_data[source_start..source_end]);
             }
 
-            crate::mm::map_user_page(
-                address_space,
-                page_address,
-                segment.writable,
-                segment.executable,
-                &initial,
-            )?;
+            address_space.map_page(page_address, segment.writable, segment.executable, &initial)?;
             page_address += PAGE_SIZE;
         }
     }

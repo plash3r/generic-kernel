@@ -77,6 +77,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "smoke")]
     {
         process::init_probe();
+        process::fault_smoke_test();
         x86_64::instructions::interrupts::int3();
         log!("[ok] breakpoint returned\n");
     }

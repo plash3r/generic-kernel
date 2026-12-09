@@ -1,4 +1,4 @@
-use kernel_core::page_tables::{clone_root, TableMemory};
+use kernel_core::page_tables::{clone_root, release_root, OwnedRoot, TableMemory};
 use kernel_core::{PhysicalMemory, PAGE_SIZE};
 use x86_64::{
     registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags},
@@ -203,28 +203,34 @@ pub fn active_root() -> u64 {
 pub fn create_user_address_space<const N: usize>(
     physical_memory_offset: u64,
     pmm: &mut PhysicalMemory<N>,
-) -> Result<AddressSpace, &'static str> {
-    let kernel_root = active_root();
+    kernel_root: AddressSpace,
+) -> Result<OwnedRoot, &'static str> {
     let before = pmm.free_bytes();
     let owned = clone_root::<16384>(
         &mut BootTables {
             offset: physical_memory_offset,
             pmm,
         },
-        kernel_root,
+        kernel_root.root,
     )
     .map_err(|_| "failed to clone process page-table tree")?;
 
-    let consumed = before
-        .checked_sub(pmm.free_bytes())
-        .ok_or("process page-table accounting underflow")?;
+    let consumed = before - pmm.free_bytes();
     if consumed != owned.table_frames as u64 * PAGE_SIZE {
+        destroy_user_address_space(physical_memory_offset, pmm, owned);
         return Err("process page-table accounting mismatch");
     }
 
-    Ok(AddressSpace {
-        root: owned.physical,
-    })
+    Ok(owned)
+}
+
+pub fn destroy_user_address_space<const N: usize>(
+    offset: u64,
+    pmm: &mut PhysicalMemory<N>,
+    root: OwnedRoot,
+) {
+    assert_ne!(root.physical, active_root(), "freeing active page tables");
+    release_root(&mut BootTables { offset, pmm }, root);
 }
 
 pub fn activate_address_space(address_space: AddressSpace) -> Result<(), &'static str> {
@@ -302,11 +308,16 @@ pub fn map_user_page<const N: usize>(
     // SAFETY: the page is confirmed unmapped in this process address space,
     // the frame is uniquely allocated from PMM, and USER_ACCESSIBLE is
     // intentionally confined to private PML4 slot 0.
-    unsafe {
-        mapper
-            .map_to(page, frame, flags, &mut allocator)
-            .map_err(|_| "failed to map user page")?
-            .flush();
+    let mapping = unsafe { mapper.map_to(page, frame, flags, &mut allocator) };
+    match mapping {
+        Ok(flush) => flush.flush(),
+        Err(_) => {
+            allocator
+                .pmm
+                .free_pages(physical, 1)
+                .expect("unmapped frame must belong to the PMM");
+            return Err("failed to map user page");
+        }
     }
 
     Ok(physical)

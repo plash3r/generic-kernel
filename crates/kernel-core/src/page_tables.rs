@@ -106,6 +106,12 @@ fn clone_table<const LIMIT: usize>(
     result
 }
 
+/// Release an inactive, exclusively owned root and its paging structures.
+/// The caller owns mapped data frames separately.
+pub fn release_root(memory: &mut impl TableMemory, root: OwnedRoot) {
+    release_tree(memory, root.physical, 4);
+}
+
 fn release_tree(memory: &mut impl TableMemory, frame: u64, level: usize) {
     if level > 1 {
         for index in 0..512 {

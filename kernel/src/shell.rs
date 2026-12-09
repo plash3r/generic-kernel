@@ -389,7 +389,6 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         summary.fail(console, format_args!("kernel scheduler is not initialized"));
     }
 
-    let user = crate::arch::user::diagnostics();
     let process = crate::process::diagnostics();
     if process.process_count > 0 && process.isolated_address_space {
         summary.ok(

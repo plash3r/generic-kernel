@@ -1,3 +1,4 @@
+use super::user::{self, Fault};
 use spin::Lazy;
 use x86_64::{
     instructions::{
@@ -70,6 +71,7 @@ static GDT: Lazy<(
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
     idt.breakpoint.set_handler_fn(breakpoint);
+    idt.divide_error.set_handler_fn(divide_error);
     idt.invalid_opcode.set_handler_fn(invalid_opcode);
     idt.general_protection_fault
         .set_handler_fn(general_protection);
@@ -140,15 +142,29 @@ extern "x86-interrupt" fn breakpoint(frame: InterruptStackFrame) {
     );
 }
 
+fn abort_user(frame: &InterruptStackFrame, fault: Fault) {
+    if frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        user::abort_on_fault(fault);
+    }
+}
+
+extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
+    abort_user(&frame, Fault::Arithmetic);
+    panic!("divide error: {frame:?}");
+}
+
 extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
+    abort_user(&frame, Fault::IllegalInstruction);
     panic!("invalid opcode: {frame:?}");
 }
 
 extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u64) {
+    abort_user(&frame, Fault::MemoryAccess);
     panic!("GP {code:#x}: {frame:?}");
 }
 
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
+    abort_user(&frame, Fault::MemoryAccess);
     panic!(
         "page fault {:?}, {:?}: {:?}",
         x86_64::registers::control::Cr2::read(),

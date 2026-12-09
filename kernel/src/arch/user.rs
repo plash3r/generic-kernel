@@ -1,6 +1,6 @@
 use core::{
     arch::global_asm,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
 };
 use x86_64::VirtAddr;
 
@@ -23,6 +23,30 @@ const DISPLAY_INFO_BYTES: usize = 32;
 
 static LAST_CPL: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum Fault {
+    IllegalInstruction = 4,
+    Arithmetic = 8,
+    MemoryAccess = 11,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exit {
+    Status(u64),
+    Fault(Fault),
+}
+
+impl Exit {
+    pub fn status(self) -> u64 {
+        match self {
+            Self::Status(status) => status,
+            Self::Fault(fault) => 128 + fault as u64,
+        }
+    }
+}
 
 #[no_mangle]
 static mut GENERIC_USER_KERNEL_RSP: u64 = 0;
@@ -58,6 +82,7 @@ generic_enter_user:
     .global generic_int80_entry
     .type generic_int80_entry,@function
 generic_int80_entry:
+    cld
     push rax
     push rbx
     push rcx
@@ -104,8 +129,16 @@ generic_int80_entry:
     iretq
 
 .Lgeneric_user_exit:
-    mov rsp, [rip + GENERIC_USER_KERNEL_RSP]
     mov rax, [rip + GENERIC_USER_EXIT_CODE]
+    jmp .Lgeneric_return_to_kernel
+    .size generic_int80_entry, .-generic_int80_entry
+
+    .global generic_abort_user
+    .type generic_abort_user,@function
+generic_abort_user:
+    mov rax, rdi
+.Lgeneric_return_to_kernel:
+    mov rsp, [rip + GENERIC_USER_KERNEL_RSP]
     pop r15
     pop r14
     pop r13
@@ -113,7 +146,7 @@ generic_int80_entry:
     pop rbx
     pop rbp
     ret
-    .size generic_int80_entry, .-generic_int80_entry
+    .size generic_abort_user, .-generic_abort_user
 "#
 );
 
@@ -126,6 +159,7 @@ unsafe extern "C" {
         kernel_rsp_slot: *mut u64,
     ) -> u64;
     fn generic_int80_entry();
+    fn generic_abort_user(status: u64) -> !;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -145,30 +179,46 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
-pub fn enter(user_rip: u64, user_rsp: u64) -> u64 {
-    LAST_CPL.store(0, Ordering::SeqCst);
+pub fn enter(user_rip: u64, user_rsp: u64) -> Exit {
     let (user_cs, user_ss) = crate::arch::interrupts::user_selectors();
     let kernel_rsp_slot = core::ptr::addr_of_mut!(GENERIC_USER_KERNEL_RSP);
 
-    // SAFETY: the process loader guarantees that RIP and RSP point into
-    // USER_ACCESSIBLE mappings. The selectors are DPL3 and TSS.RSP0 is valid.
-    let exit = unsafe {
-        generic_enter_user(
-            user_rip,
-            user_rsp,
-            user_cs as u64,
-            user_ss as u64,
-            kernel_rsp_slot,
-        )
-    };
+    let status = x86_64::instructions::interrupts::without_interrupts(|| {
+        LAST_CPL.store(0, Ordering::SeqCst);
+        LAST_FAULT.store(0, Ordering::SeqCst);
+        // SAFETY: the process loader mapped RIP and RSP in the active private CR3.
+        // TSS.RSP0 and the ring-3 selectors are initialized, and only this CPU runs userspace.
+        let status = unsafe {
+            generic_enter_user(
+                user_rip,
+                user_rsp,
+                user_cs as u64,
+                user_ss as u64,
+                kernel_rsp_slot,
+            )
+        };
+        // SAFETY: trap return restored this kernel continuation with interrupts masked.
+        unsafe { kernel_rsp_slot.write(0) };
+        status
+    });
 
-    assert_eq!(
-        LAST_CPL.load(Ordering::SeqCst),
-        3,
-        "userspace syscall did not originate at CPL3"
-    );
-    LAST_EXIT.store(exit, Ordering::SeqCst);
-    exit
+    assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
+    LAST_EXIT.store(status, Ordering::SeqCst);
+    match LAST_FAULT.load(Ordering::SeqCst) {
+        0 => Exit::Status(status),
+        4 => Exit::Fault(Fault::IllegalInstruction),
+        8 => Exit::Fault(Fault::Arithmetic),
+        11 => Exit::Fault(Fault::MemoryAccess),
+        _ => unreachable!("invalid fault classification"),
+    }
+}
+
+pub fn abort_on_fault(fault: Fault) -> ! {
+    LAST_CPL.store(3, Ordering::SeqCst);
+    LAST_FAULT.store(fault as u8, Ordering::SeqCst);
+    // SAFETY: only a ring-3 fault handler calls this with interrupts masked.
+    // Enter saved the current kernel continuation before switching to ring 3.
+    unsafe { generic_abort_user(Exit::Fault(fault).status()) }
 }
 
 #[no_mangle]
