@@ -8,7 +8,7 @@ use spin::Mutex;
 
 static VFS: Mutex<Option<Vfs>> = Mutex::new(None);
 
-pub fn init(block_device: Option<Box<dyn BlockDevice>>) {
+pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     let mut vfs = Vfs::new(Box::new(RamFs::new()));
 
     for path in ["/bin", "/dev", "/etc", "/home", "/mnt", "/tmp"] {
@@ -17,7 +17,7 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>) {
     }
 
     let initramfs_files =
-        crate::initramfs::unpack(&mut vfs).expect("failed to unpack Generic initramfs");
+        crate::initramfs::unpack(archive, &mut vfs).expect("failed to unpack Generic initramfs");
     crate::log!(
         "[ok] initramfs {} files loaded into root ramfs\n",
         initramfs_files

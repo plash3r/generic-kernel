@@ -1,84 +1,67 @@
 use alloc::string::String;
 use kernel_core::vfs::{NodeKind, Vfs, VfsError};
 
-static ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs.gir"));
-
-pub fn unpack(vfs: &mut Vfs) -> Result<usize, VfsError> {
-    if ARCHIVE.len() < 5 || &ARCHIVE[..4] != b"GIR1" {
-        return Err(VfsError::CorruptFilesystem);
+pub fn boot_archive(info: &bootloader_api::BootInfo) -> Option<&'static [u8]> {
+    let address = info.ramdisk_addr.into_option()?;
+    let len = usize::try_from(info.ramdisk_len).ok()?;
+    if address == 0 || len == 0 || len > isize::MAX as usize {
+        return None;
     }
+    address.checked_add(len as u64)?;
+    // SAFETY: the bootloader gives the virtual address of its ramdisk mapping.
+    // The PMM excludes bootloader-owned frames and the kernel never mutates them.
+    Some(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
+}
 
-    let mut offset = 4usize;
-    let mut files = 0usize;
+pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
+    let mut remaining = archive
+        .strip_prefix(b"GIR1")
+        .ok_or(VfsError::CorruptFilesystem)?;
+    let mut files = 0;
     loop {
-        let kind = *ARCHIVE.get(offset).ok_or(VfsError::CorruptFilesystem)?;
-        offset += 1;
+        let kind = take(&mut remaining, 1)?[0];
         if kind == 0 {
-            break;
+            if remaining.is_empty() {
+                return Ok(files);
+            }
+            return Err(VfsError::CorruptFilesystem);
         }
-
-        let path_len = read_u16(&mut offset)? as usize;
-        let data_len = read_u32(&mut offset)? as usize;
-        let path_bytes = ARCHIVE
-            .get(offset..offset + path_len)
-            .ok_or(VfsError::CorruptFilesystem)?;
-        offset += path_len;
-        let path_text =
-            core::str::from_utf8(path_bytes).map_err(|_| VfsError::CorruptFilesystem)?;
+        let path_len =
+            u16::from_le_bytes(take(&mut remaining, 2)?.try_into().expect("two bytes")) as usize;
+        let data_len =
+            u32::from_le_bytes(take(&mut remaining, 4)?.try_into().expect("four bytes")) as usize;
+        let name = core::str::from_utf8(take(&mut remaining, path_len)?)
+            .map_err(|_| VfsError::CorruptFilesystem)?;
+        if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(VfsError::CorruptFilesystem);
+        }
         let mut path = String::from("/");
-        path.push_str(path_text);
+        path.push_str(name);
 
         match kind {
             1 => {
-                let data = ARCHIVE
-                    .get(offset..offset + data_len)
-                    .ok_or(VfsError::CorruptFilesystem)?;
-                offset += data_len;
-                match vfs.metadata(&path) {
-                    Ok(metadata) if metadata.kind == NodeKind::File => {
-                        vfs.truncate(&path, 0)?;
-                    }
-                    Ok(_) => return Err(VfsError::AlreadyExists),
-                    Err(VfsError::NotFound) => {
-                        vfs.create_file(&path)?;
-                    }
-                    Err(error) => return Err(error),
-                }
+                let data = take(&mut remaining, data_len)?;
+                vfs.create_file(&path)?;
                 vfs.write(&path, 0, data)?;
                 files += 1;
             }
-            2 => {
-                if data_len != 0 {
-                    return Err(VfsError::CorruptFilesystem);
+            2 if data_len == 0 => match vfs.metadata(&path) {
+                Ok(metadata) if metadata.kind == NodeKind::Directory => {}
+                Ok(_) => return Err(VfsError::AlreadyExists),
+                Err(VfsError::NotFound) => {
+                    vfs.create_dir(&path)?;
                 }
-                match vfs.metadata(&path) {
-                    Ok(metadata) if metadata.kind == NodeKind::Directory => {}
-                    Ok(_) => return Err(VfsError::AlreadyExists),
-                    Err(VfsError::NotFound) => {
-                        vfs.create_dir(&path)?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
+                Err(error) => return Err(error),
+            },
             _ => return Err(VfsError::CorruptFilesystem),
         }
     }
-
-    Ok(files)
 }
 
-fn read_u16(offset: &mut usize) -> Result<u16, VfsError> {
-    let bytes = ARCHIVE
-        .get(*offset..*offset + 2)
+fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], VfsError> {
+    let (value, rest) = input
+        .split_at_checked(len)
         .ok_or(VfsError::CorruptFilesystem)?;
-    *offset += 2;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn read_u32(offset: &mut usize) -> Result<u32, VfsError> {
-    let bytes = ARCHIVE
-        .get(*offset..*offset + 4)
-        .ok_or(VfsError::CorruptFilesystem)?;
-    *offset += 4;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    *input = rest;
+    Ok(value)
 }

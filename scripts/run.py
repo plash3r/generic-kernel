@@ -90,23 +90,12 @@ if not args.bios:
     if not firmware or not Path(firmware).is_file():
         sys.exit("set OVMF_CODE to an OVMF firmware file")
 
-if args.iso:
-    stem = "generic-smoke" if args.smoke else "generic"
-    image = root / "build" / f"{stem}.iso"
-else:
-    stem = "generic-smoke-uefi" if args.smoke else "generic-uefi"
-    image = root / "build" / f"{stem}.img"
-
+mode = "smoke" if args.smoke else "debug" if args.debug else "release"
+stem = "generic" if mode == "release" else f"generic-{mode}"
+builder = "build-iso.sh" if args.iso else "build.sh"
+image = root / "build" / (f"{stem}.iso" if args.iso else f"{stem}-uefi.img")
 if not image.is_file():
-    if args.iso:
-        sys.exit(
-            "build the ISO first: bash scripts/build-iso.sh "
-            + ("smoke" if args.smoke else "normal")
-        )
-    sys.exit(
-        "build the image first: bash scripts/build.sh "
-        + ("smoke" if args.smoke else "normal")
-    )
+    sys.exit(f"build the image first: bash scripts/{builder} {mode}")
 
 cmd = [
     qemu,

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+mode="${1:-release}"
+case "$mode" in
+  release|normal) mode=release ;;
+  debug|smoke) ;;
+  *) echo "usage: $0 [release|debug|smoke]" >&2; exit 2 ;;
+esac
+
+out="build/userspace/$mode"
+mkdir -p "$out"
+binaries=()
+if [[ "$mode" == smoke ]]; then
+  "${CLANG:-clang}" -target x86_64-unknown-none -ffreestanding -fno-stack-protector \
+    -mno-red-zone -c userspace/bootstrap/init.S -o "$out/init.o"
+  "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld -o "$out/init" "$out/init.o"
+  binaries+=(--init "$out/init")
+else
+  gui="${GENERIC_GUI_ELF:-}"
+  if [[ -z "$gui" && ( -n "${GENERIC_GUI_ROOT:-}" || -f ../generic-gui/Cargo.toml || -f .deps/generic-gui/Cargo.toml ) ]]; then
+    gui="$(bash scripts/gui.sh)"
+  fi
+  if [[ -n "$gui" ]]; then
+    binaries+=(--gui "$gui")
+  fi
+fi
+python3 tools/initramfs.py initramfs "$out/initramfs.gir" "${binaries[@]}"
+printf '%s\n' "$out/initramfs.gir"

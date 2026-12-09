@@ -11,6 +11,7 @@ pub fn probe() -> i32 {
     unsafe { rcl_generic_probe() }
 }
 
+#[cfg(feature = "smoke")]
 pub fn verify() {
     let value = probe();
     assert_eq!(

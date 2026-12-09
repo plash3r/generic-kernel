@@ -177,6 +177,14 @@ It produces build/generic-uefi.img.
 
 The encoded image is build/generic-x128.img.
 
+## Component builds
+
+`bash scripts/build-kernel.sh release` builds the kernel ELF independently.
+`bash scripts/build-userspace.sh release` packages userspace in a GIR1 ramdisk.
+The disk and ISO scripts combine both artifacts. The available modes are
+`release` (also `normal`), `debug` with symbols and `smoke` with boot probes.
+Build the debug image before starting QEMU with `python3 scripts/run.py --debug`.
+
 ## Recontrol regeneration
 
 Use an installed compiler:

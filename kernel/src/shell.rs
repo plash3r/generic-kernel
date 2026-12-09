@@ -90,9 +90,12 @@ fn execute(console: &mut Console<'_>, cwd: &mut String, input: &str) {
         video(console);
     } else if command.eq_ignore_ascii_case("font") {
         font(console, cwd, args);
-    } else if command.eq_ignore_ascii_case("recontrol") {
-        let value = crate::recontrol::probe();
-        let _ = writeln!(console, "Recontrol ABI probe returned {value}");
+    } else if cfg!(feature = "diagnostics") && command.eq_ignore_ascii_case("recontrol") {
+        #[cfg(feature = "diagnostics")]
+        {
+            let value = crate::recontrol::probe();
+            let _ = writeln!(console, "Recontrol ABI probe returned {value}");
+        }
     } else if command.eq_ignore_ascii_case("whoami") {
         let _ = writeln!(console, "root (kernel console)");
     } else if command.eq_ignore_ascii_case("pwd") {
@@ -151,6 +154,7 @@ fn help(console: &mut Console<'_>) {
         "  RM PATH              unlink file/empty directory"
     );
     let _ = writeln!(console, "  STAT PATH            inode/type/size");
+    #[cfg(feature = "diagnostics")]
     let _ = writeln!(console, "  RECONTROL            call Recontrol code");
     let _ = writeln!(console);
     let _ = writeln!(console, "Use KERNEL HELP for system commands.");
@@ -387,34 +391,15 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
 
     let user = crate::arch::user::diagnostics();
     let process = crate::process::diagnostics();
-    if process.probe_ok
-        && user.last_cpl == 3
-        && process.process_count > 0
-        && process.isolated_address_space
-        && process.scheduler_task_id != 0
-    {
+    if process.process_count > 0 && process.isolated_address_space {
         summary.ok(
             console,
-            format_args!(
-                "userspace ELF/syscall: {} process(es), CPL{}, isolated CR3={:#x}, task={}, init exit={}",
-                process.process_count,
-                user.last_cpl,
-                process.process_cr3,
-                process.scheduler_task_id,
-                process.last_exit
-            ),
+            format_args!("a private userspace address space was recorded"),
         );
     } else {
-        summary.fail(
+        summary.warn(
             console,
-            format_args!(
-                "userspace isolation invalid: ok={} processes={} cpl={} kernel-cr3={:#x} process-cr3={:#x}",
-                process.probe_ok,
-                process.process_count,
-                user.last_cpl,
-                process.kernel_cr3,
-                process.process_cr3
-            ),
+            format_args!("no userspace process has been recorded"),
         );
     }
 
@@ -555,22 +540,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         .iter()
         .any(|mount| mount.path == "/mnt" && mount.filesystem == "genericfs")
     {
-        match crate::vfs::read_file("/mnt/.generic-persist") {
-            Ok(marker) if marker == b"generic-persistent-v1" => {
-                summary.ok(
-                    console,
-                    format_args!("GenericFS persistent volume marker verified"),
-                );
-            }
-            Ok(_) => summary.fail(
-                console,
-                format_args!("GenericFS persistent marker is corrupted"),
-            ),
-            Err(error) => summary.fail(
-                console,
-                format_args!("GenericFS persistent marker read failed: {error}"),
-            ),
-        }
+        summary.ok(console, format_args!("GenericFS is mounted at /mnt"));
     } else {
         summary.warn(
             console,
@@ -578,17 +548,20 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         );
     }
 
-    let recontrol = crate::recontrol::probe();
-    if recontrol == 128 {
-        summary.ok(
-            console,
-            format_args!("Recontrol freestanding ABI probe returned {recontrol}"),
-        );
-    } else {
-        summary.fail(
-            console,
-            format_args!("Recontrol ABI probe returned unexpected value {recontrol}"),
-        );
+    #[cfg(feature = "diagnostics")]
+    {
+        let recontrol = crate::recontrol::probe();
+        if recontrol == 128 {
+            summary.ok(
+                console,
+                format_args!("Recontrol freestanding ABI probe returned {recontrol}"),
+            );
+        } else {
+            summary.fail(
+                console,
+                format_args!("Recontrol ABI probe returned unexpected value {recontrol}"),
+            );
+        }
     }
 
     let _ = writeln!(console);

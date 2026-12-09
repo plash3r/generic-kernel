@@ -85,6 +85,7 @@ pub fn init(info: &BootInfo) {
         .expect("invalid physical-memory map");
     let initial_total = pmm.total_bytes();
 
+    #[cfg(feature = "smoke")]
     verify_physical_memory(physical_memory_offset, &mut pmm);
 
     // Clone and activate a fully owned table tree before adding mappings.
@@ -102,6 +103,7 @@ pub fn init(info: &BootInfo) {
     );
 
     heap::KERNEL_ALLOCATOR.init(HEAP_START as usize, HEAP_SIZE as usize);
+    #[cfg(feature = "smoke")]
     heap::KERNEL_ALLOCATOR.verify();
 
     crate::log!(
@@ -278,6 +280,7 @@ pub fn stats() -> MemoryStats {
     }
 }
 
+#[cfg(feature = "smoke")]
 fn verify_physical_memory(
     physical_memory_offset: u64,
     pmm: &mut PhysicalMemory<PMM_REGION_CAPACITY>,

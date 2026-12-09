@@ -1,6 +1,6 @@
 # Recontrol integration in Generic
 
-Generic now links Recontrol-generated machine code directly into the
+Diagnostic builds link Recontrol-generated machine code directly into the
 freestanding x86_64 kernel. The source is
 userspace/recontrol/kernel_probe.rcl. The compiler emits LLVM IR, and
 kernel/build.rs compiles that IR for x86_64-unknown-none and links the object

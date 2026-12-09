@@ -197,6 +197,7 @@ impl KernelAllocator {
         }
     }
 
+    #[cfg(feature = "smoke")]
     pub fn verify(&self) {
         let before = self.free_bytes();
         let small = Layout::from_size_align(37, 8).expect("valid heap smoke layout");

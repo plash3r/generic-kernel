@@ -10,6 +10,7 @@ mod arch;
 mod initramfs;
 mod mm;
 mod process;
+#[cfg(feature = "diagnostics")]
 mod recontrol;
 mod shell;
 mod task;
@@ -36,6 +37,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     // Execute a small function compiled from Recontrol and linked directly into
     // this no_std kernel image. This validates the compiler/kernel ABI before
     // relying on Recontrol for larger system components.
+    #[cfg(feature = "smoke")]
     recontrol::verify();
 
     // Keep generic allocation policy separate from x86_64 page-table mechanics:
@@ -51,7 +53,8 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
             None
         }
     };
-    vfs::init(block_device);
+    let archive = initramfs::boot_archive(info).expect("missing or invalid boot ramdisk");
+    vfs::init(block_device, archive);
 
     // Discover ACPI interrupt topology, install xAPIC/IOAPIC routing, initialize
     // PS/2 event queues and start the first Generic system timer.
@@ -71,10 +74,12 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
         );
     }
 
-    process::init_probe();
-
-    x86_64::instructions::interrupts::int3();
-    log!("[ok] breakpoint returned\n");
+    #[cfg(feature = "smoke")]
+    {
+        process::init_probe();
+        x86_64::instructions::interrupts::int3();
+        log!("[ok] breakpoint returned\n");
+    }
     log!("GENERIC: READY\n");
 
     #[cfg(not(feature = "smoke"))]

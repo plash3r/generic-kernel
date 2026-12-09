@@ -11,7 +11,8 @@ kernel-core = { path = "../crates/kernel-core" }
 noto-sans-mono-bitmap = { version = "=0.3.2", default-features = false, features = ["regular", "bold", "size_16", "size_20", "size_24", "unicode-basic-latin"] }
 
 [features]
-smoke = []
+diagnostics = []
+smoke = ["diagnostics"]
 
 [[bin]]
 name = "generic-kernel"

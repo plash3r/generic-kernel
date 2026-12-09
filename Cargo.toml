@@ -14,3 +14,7 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
+
+[profile.kernel-debug]
+inherits = "release"
+debug = 2
