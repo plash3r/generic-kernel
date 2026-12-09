@@ -36,10 +36,11 @@ parser.add_argument(
     action="store_true",
     help="attach build/generic-storage.img as a persistent legacy virtio-blk disk",
 )
+parser.add_argument("--storage-image", type=Path, help="attach an explicit raw virtio-blk image")
 parser.add_argument(
-    "--expect-storage-recovered",
-    action="store_true",
-    help="smoke mode: require GenericFS to recover an existing persistent volume",
+    "--expect-storage",
+    choices=("fixture", "skipped"),
+    help="assert that the guest read the storage fixture or skipped an unknown image",
 )
 args = parser.parse_args()
 
@@ -47,14 +48,21 @@ if args.smoke and args.debug:
     parser.error("--smoke and --debug are mutually exclusive")
 if args.gui_smoke and (args.smoke or args.debug or args.graphical):
     parser.error("--gui-smoke cannot be combined with --smoke, --debug or --graphical")
-if args.gui_smoke and (args.iso or args.bios or args.storage):
+if args.gui_smoke and (args.iso or args.bios or args.storage or args.storage_image):
     parser.error("--gui-smoke currently validates the normal UEFI disk image only")
 if args.smoke and args.graphical:
     parser.error("--smoke and --graphical are mutually exclusive")
 if args.bios and not args.iso:
     parser.error("--bios currently requires --iso")
-if args.expect_storage_recovered and not (args.smoke and args.storage):
-    parser.error("--expect-storage-recovered requires --smoke --storage")
+if args.storage and args.storage_image:
+    parser.error("--storage and --storage-image are mutually exclusive")
+storage = args.storage_image
+if args.storage:
+    storage = root / "build" / "generic-storage.img"
+if args.expect_storage and storage is None:
+    parser.error("--expect-storage requires a storage image")
+if args.expect_storage and (args.graphical or args.debug):
+    parser.error("--expect-storage uses a bounded headless boot")
 
 qemu = shutil.which("qemu-system-x86_64")
 if not qemu:
@@ -121,17 +129,17 @@ if args.iso:
     cmd += ["-cdrom", str(image), "-boot", "d"]
 else:
     boot_drive = f"format=raw,file={image}"
-    if args.storage:
+    if storage is not None:
         boot_drive += ",snapshot=on"
     cmd += ["-drive", boot_drive]
 
-if args.storage:
-    storage = root / "build" / "generic-storage.img"
+if storage is not None:
     if not storage.is_file():
-        sys.exit("create persistent storage first: bash scripts/storage.sh create")
+        sys.exit(f"storage image not found: {storage}")
+    storage_path = str(storage.resolve()).replace(",", ",,")
     cmd += [
         "-drive",
-        f"id=generic-storage,if=none,format=raw,file={storage}",
+        f"id=generic-storage,if=none,format=raw,file={storage_path}",
         "-device",
         "virtio-blk-pci,drive=generic-storage,disable-modern=on",
     ]
@@ -145,7 +153,7 @@ cmd += [
     "none",
     "-no-reboot",
 ]
-if not args.storage:
+if storage is None:
     cmd += ["-snapshot"]
 
 if not args.graphical:
@@ -187,16 +195,17 @@ if args.gui_smoke:
     print("GUI smoke PASSED: ring3 display server presented the first desktop frame")
     sys.exit(0)
 
-if not args.smoke:
+if not args.smoke and args.expect_storage is None:
     sys.exit(subprocess.call(cmd))
 
-cmd += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
+if args.smoke:
+    cmd += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
 try:
     result = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=60,
+        timeout=60 if args.smoke else 12,
     )
     output = result.stdout
     code = result.returncode
@@ -204,17 +213,32 @@ except subprocess.TimeoutExpired as exc:
     output = exc.stdout or b""
     code = None
 
-if args.iso and args.bios:
+if not args.smoke:
+    log_name = "normal-storage.log"
+elif args.iso and args.bios:
     log_name = "smoke-iso-bios.log"
 elif args.iso:
     log_name = "smoke-iso-uefi.log"
-elif args.storage:
+elif storage is not None:
     log_name = "smoke-storage.log"
 else:
     log_name = "smoke.log"
 
 (root / "build" / log_name).write_bytes(output)
 sys.stdout.buffer.write(output)
+if args.expect_storage == "skipped":
+    if b"[warn] storage skipped:" not in output or b"[ok] GenericFS mounted" in output:
+        sys.exit(f"unknown storage was not skipped; see build/{log_name}")
+elif args.expect_storage == "fixture":
+    if b"[ok] GenericFS read the storage fixture" not in output:
+        sys.exit(f"storage fixture was not read; see build/{log_name}")
+
+if not args.smoke:
+    if code is not None or b"GENERIC: READY" not in output or b"GENERIC: PANIC" in output:
+        sys.exit(f"normal storage boot FAILED (QEMU exit={code}); see build/{log_name}")
+    print("Normal storage boot PASSED")
+    sys.exit(0)
+
 if code != 33 or b"GENERIC: READY" not in output or b"GENERIC: PANIC" in output:
     sys.exit(f"smoke FAILED (QEMU exit={code}); see build/{log_name}")
 if b"[ok] Generic-owned CR3 " not in output:
@@ -233,10 +257,9 @@ if b"[ok] userspace ELF /bin/init:" not in output or b"CPL3" not in output:
     sys.exit(f"userspace ELF/ring3 smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
-if args.storage and b"GenericFS" not in output:
-    sys.exit(f"storage smoke FAILED; see build/{log_name}")
-if args.expect_storage_recovered and b"GenericFS recovered persistent volume" not in output:
-    sys.exit(f"persistent recovery FAILED; see build/{log_name}")
+if storage is not None and args.expect_storage is None:
+    if b"[ok] GenericFS mounted at /mnt:" not in output:
+        sys.exit(f"storage smoke FAILED; see build/{log_name}")
 
 if args.iso:
     firmware_name = "BIOS" if args.bios else "UEFI"
@@ -244,7 +267,7 @@ if args.iso:
         f"smoke PASSED from hybrid ISO ({firmware_name}): "
         "boot, APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console, physical RAM and breakpoint"
     )
-elif args.storage:
+elif storage is not None:
     print("smoke PASSED with APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console and persistent virtio-blk GenericFS")
 else:
     print("smoke PASSED from disk: boot, APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console, physical RAM and breakpoint")

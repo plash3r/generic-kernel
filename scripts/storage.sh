@@ -3,26 +3,35 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 command="${1:-create}"
-image="build/generic-storage.img"
 size="${2:-16M}"
-
 mkdir -p build
+
 case "$command" in
   create)
-    if [[ ! -f "$image" ]]; then
-      truncate -s "$size" "$image"
-      echo "created $image ($size)"
-    else
-      echo "$image already exists"
+    image=build/generic-storage.img
+    if [[ -e "$image" || -L "$image" ]]; then
+      echo "$image already exists" >&2
+      exit 1
     fi
+    options=()
     ;;
-  reset)
-    rm -f "$image"
-    truncate -s "$size" "$image"
-    echo "reset $image ($size)"
+  fixture)
+    image=build/generic-storage-fixture.img
+    options=(--smoke-fixture)
     ;;
   *)
-    echo "usage: $0 [create|reset] [SIZE]" >&2
+    echo "usage: $0 [create|fixture] [SIZE]" >&2
     exit 2
     ;;
 esac
+
+temp="$(mktemp build/.generic-storage.XXXXXXXX)"
+trap 'rm -f -- "$temp"' EXIT
+truncate -s "$size" "$temp"
+tools/mkfs.genericfs "$temp" --force "${options[@]}"
+if [[ "$command" == create ]]; then
+  ln -T -- "$temp" "$image"
+else
+  mv -fT -- "$temp" "$image"
+fi
+echo "created $image ($size)"

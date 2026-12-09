@@ -12,7 +12,7 @@ jobs:
       - name: Format and core tests
         run: |
           cargo fmt --all -- --check
-          cargo test --locked -p kernel-core
+          cargo test --locked -p kernel-core -p generic-mkfs
           python3 -m py_compile tools/x128.py tools/uefi_iso.py scripts/run.py
       - name: x128 reference boot
         run: |
@@ -49,9 +49,22 @@ jobs:
           python3 scripts/run.py --smoke
       - name: Persistent storage smoke test
         run: |
-          bash scripts/storage.sh reset 16M
-          python3 scripts/run.py --smoke --storage
-          python3 scripts/run.py --smoke --storage --expect-storage-recovered
+          bash scripts/storage.sh fixture 16M
+          for pass in 1 2; do
+            python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
+          done
+      - name: Preserve unknown disks during normal boot
+        run: |
+          for image in build/blank.img build/unknown.img; do
+            truncate -s 16M "$image"
+          done
+          printf 'foreign filesystem' | dd of=build/unknown.img conv=notrunc status=none
+          sha256sum build/blank.img build/unknown.img > build/storage-before.sha256
+          bash scripts/build.sh normal
+          for image in build/blank.img build/unknown.img; do
+            python3 scripts/run.py --storage-image "$image" --expect-storage skipped
+          done
+          sha256sum -c build/storage-before.sha256
       - name: Build hybrid ISO
         run: bash scripts/build-iso.sh smoke
       - name: UEFI ISO boot smoke test
@@ -66,7 +79,8 @@ jobs:
             build/gui-smoke.log
             build/smoke.log
             build/smoke-storage.log
-            build/generic-storage.img
+            build/generic-storage-fixture.img
+            build/normal-storage.log
             build/smoke-iso-uefi.log
             build/smoke-iso-bios.log
             build/generic-smoke.iso

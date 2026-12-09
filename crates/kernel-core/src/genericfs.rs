@@ -68,57 +68,52 @@ pub struct GenericFs {
 }
 
 impl GenericFs {
-    pub fn mount(
-        device: Box<dyn BlockDevice>,
-        format_if_missing: bool,
-    ) -> Result<(Self, bool), VfsError> {
-        if device.sector_count() <= DATA_START + 1 {
-            return Err(VfsError::NoSpace);
-        }
-
+    pub fn mount(device: Box<dyn BlockDevice>) -> Result<Self, VfsError> {
+        Self::check_size(device.sector_count())?;
         let fs = Self { device };
         let mut superblock = [0u8; SECTOR_SIZE];
         fs.device
             .read_sector(0, &mut superblock)
             .map_err(map_block)?;
 
-        if &superblock[..8] == MAGIC {
-            if read_u32(&superblock, 8) != VERSION
-                || read_u32(&superblock, 12) as usize != INODE_COUNT
-                || read_u64(&superblock, 16) != DATA_START
-                || read_u64(&superblock, 24) != fs.device.sector_count()
-            {
-                return Err(VfsError::CorruptFilesystem);
-            }
-            if fs.read_inode(1)?.kind != 2 {
-                return Err(VfsError::CorruptFilesystem);
-            }
-            return Ok((fs, false));
-        }
-
-        if !format_if_missing {
+        if &superblock[..8] != MAGIC
+            || read_u32(&superblock, 8) != VERSION
+            || read_u32(&superblock, 12) as usize != INODE_COUNT
+            || read_u64(&superblock, 16) != DATA_START
+            || read_u64(&superblock, 24) != fs.device.sector_count()
+            || fs.read_inode(1)?.kind != 2
+        {
             return Err(VfsError::CorruptFilesystem);
         }
-        fs.format()?;
-        Ok((fs, true))
+        Ok(fs)
     }
 
-    fn format(&self) -> Result<(), VfsError> {
+    pub fn check_size(sectors: u64) -> Result<(), VfsError> {
+        if sectors <= DATA_START + 1 {
+            return Err(VfsError::NoSpace);
+        }
+        Ok(())
+    }
+
+    /// Initialize GenericFS v1 metadata on a device explicitly selected by the caller.
+    pub fn format(device: Box<dyn BlockDevice>) -> Result<Self, VfsError> {
+        Self::check_size(device.sector_count())?;
+        let fs = Self { device };
         let zero = [0u8; SECTOR_SIZE];
         for sector in 0..DATA_START {
-            self.device.write_sector(sector, &zero).map_err(map_block)?;
+            fs.device.write_sector(sector, &zero).map_err(map_block)?;
         }
+        fs.write_inode(1, DiskInode::root())?;
 
+        // Publish the signature once the root inode has been initialized.
         let mut superblock = [0u8; SECTOR_SIZE];
         superblock[..8].copy_from_slice(MAGIC);
         write_u32(&mut superblock, 8, VERSION);
         write_u32(&mut superblock, 12, INODE_COUNT as u32);
         write_u64(&mut superblock, 16, DATA_START);
-        write_u64(&mut superblock, 24, self.device.sector_count());
-        self.device
-            .write_sector(0, &superblock)
-            .map_err(map_block)?;
-        self.write_inode(1, DiskInode::root())
+        write_u64(&mut superblock, 24, fs.device.sector_count());
+        fs.device.write_sector(0, &superblock).map_err(map_block)?;
+        Ok(fs)
     }
 
     fn read_inode(&self, inode: Inode) -> Result<DiskInode, VfsError> {
@@ -549,10 +544,23 @@ mod tests {
     }
 
     #[test]
+    fn mount_never_writes_to_unrecognized_or_damaged_images() {
+        for signature in [b"FOREIGN!".as_slice(), MAGIC.as_slice()] {
+            let (device, bytes) = device();
+            bytes.lock().unwrap()[..8].copy_from_slice(signature);
+            let before = bytes.lock().unwrap().clone();
+            assert!(matches!(
+                GenericFs::mount(device),
+                Err(VfsError::CorruptFilesystem)
+            ));
+            assert_eq!(*bytes.lock().unwrap(), before);
+        }
+    }
+
+    #[test]
     fn survives_remount_and_preserves_tree() {
         let (device, bytes) = device();
-        let (fs, formatted) = GenericFs::mount(device, true).unwrap();
-        assert!(formatted);
+        let fs = GenericFs::format(device).unwrap();
         let mut vfs = Vfs::new(Box::new(fs));
         vfs.create_dir("/etc").unwrap();
         vfs.create_file("/etc/config").unwrap();
@@ -563,8 +571,7 @@ mod tests {
             sectors: 256,
             bytes,
         });
-        let (fs, formatted) = GenericFs::mount(device, false).unwrap();
-        assert!(!formatted);
+        let fs = GenericFs::mount(device).unwrap();
         let vfs = Vfs::new(Box::new(fs));
         assert_eq!(vfs.read_all("/etc/config").unwrap(), b"persistent");
     }
@@ -572,7 +579,7 @@ mod tests {
     #[test]
     fn reuses_space_after_delete() {
         let (device, _) = device();
-        let (fs, _) = GenericFs::mount(device, true).unwrap();
+        let fs = GenericFs::format(device).unwrap();
         let mut vfs = Vfs::new(Box::new(fs));
         vfs.create_file("/a").unwrap();
         vfs.write("/a", 0, &vec![1u8; 4096]).unwrap();

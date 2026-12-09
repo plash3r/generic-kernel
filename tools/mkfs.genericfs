@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+exec cargo run --quiet --locked --manifest-path "$root/Cargo.toml" -p generic-mkfs -- "$@"

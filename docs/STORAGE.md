@@ -60,24 +60,29 @@ Then boot with it attached:
 Files written below /mnt are stored on build/generic-storage.img and survive VM
 restarts. Root ramfs files outside /mnt are rebuilt from initramfs every boot.
 
-To erase the volume:
+Format a new image outside the kernel:
 
-    bash scripts/storage.sh reset 16M
+    tools/mkfs.genericfs build/data.img --size-bytes 16777216
+
+The formatter refuses to overwrite an existing image unless invoked with
+`--force`. That flag formats an existing regular file at its current size.
+Raw block devices and symbolic links are rejected. Formatting replaces the
+filesystem metadata. It does not securely erase old data.
+
+At boot, GenericFS mounting only reads metadata. An unrecognized or invalid
+volume is skipped, leaving the initramfs available.
 
 ## Acceptance test
 
-CI boots the same kernel twice with the same storage image:
+Create an isolated image with a known fixture file and verify that the kernel
+can read it after two boots:
 
-    bash scripts/storage.sh reset 16M
-    python3 scripts/run.py --smoke --storage
-    python3 scripts/run.py --smoke --storage --expect-storage-recovered
+    bash scripts/storage.sh fixture 16M
+    python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
+    python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
 
-The first boot formats GenericFS and writes a persistent marker. The second boot
-must read the same marker and log:
-
-    [ok] GenericFS recovered persistent volume
-
-This detects regressions that a same-boot write/read smoke test would miss.
+CI also boots the normal image with blank and unknown writable disks attached
+and compares their SHA-256 hashes before and after boot.
 
 ## Current limits
 

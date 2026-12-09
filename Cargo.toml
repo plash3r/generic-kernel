@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "crates/kernel-core", "tools/image"]
+members = ["kernel", "crates/kernel-core", "tools/image", "tools/mkfs"]
 default-members = ["crates/kernel-core"]
 
 [workspace.package]

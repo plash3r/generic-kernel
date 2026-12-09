@@ -1,0 +1,11 @@
+[package]
+name = "generic-mkfs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kernel-core = { path = "../../crates/kernel-core" }
+
+[[bin]]
+name = "mkfs-genericfs"
+path = "src/main.rs"

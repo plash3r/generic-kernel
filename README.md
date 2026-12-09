@@ -158,11 +158,8 @@ Then boot Generic with the image attached through virtio-blk:
 
     python3 scripts/run.py --storage --graphical
 
-Files under /mnt survive reboot. Reset the volume with:
-
-    bash scripts/storage.sh reset 16M
-
-See docs/STORAGE.md for the on-disk format and CI persistence test.
+Files under `/mnt` survive reboot. See `docs/STORAGE.md` for the on-disk
+format, explicit formatting commands and the CI storage test.
 
 ## UEFI disk image
 

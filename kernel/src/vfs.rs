@@ -23,53 +23,27 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>) {
         initramfs_files
     );
 
+    #[cfg(feature = "smoke")]
     verify_ramfs(&mut vfs);
 
     if let Some(device) = block_device {
         let sectors = device.sector_count();
-        let (filesystem, formatted) =
-            GenericFs::mount(device, true).expect("failed to mount GenericFS");
-        vfs.mount("/mnt", Box::new(filesystem))
-            .expect("failed to mount GenericFS at /mnt");
+        match GenericFs::mount(device).and_then(|fs| vfs.mount("/mnt", Box::new(fs))) {
+            Ok(()) => {
+                crate::log!("[ok] GenericFS mounted at /mnt: {} sectors\n", sectors);
 
-        let marker = b"generic-persistent-v1";
-        let recovered = match vfs.metadata("/mnt/.generic-persist") {
-            Ok(metadata) => {
-                assert_eq!(metadata.kind, NodeKind::File);
-                let contents = vfs
-                    .read_all("/mnt/.generic-persist")
-                    .expect("failed to read persistent marker");
-                assert_eq!(contents, marker, "persistent marker corrupted");
-                true
+                #[cfg(feature = "smoke")]
+                {
+                    let expected = b"generic-storage-smoke-v1";
+                    let mut marker = [0; b"generic-storage-smoke-v1".len() + 1];
+                    if vfs.read("/mnt/.generic-smoke-fixture", 0, &mut marker) == Ok(expected.len())
+                        && &marker[..expected.len()] == expected
+                    {
+                        crate::log!("[ok] GenericFS read the storage fixture\n");
+                    }
+                }
             }
-            Err(VfsError::NotFound) => {
-                vfs.create_file("/mnt/.generic-persist")
-                    .expect("failed to create persistent marker");
-                vfs.write("/mnt/.generic-persist", 0, marker)
-                    .expect("failed to write persistent marker");
-                false
-            }
-            Err(error) => panic!("persistent marker lookup failed: {error}"),
-        };
-
-        if formatted {
-            seed_file(
-                &mut vfs,
-                "/mnt/README",
-                b"GenericFS persistent volume. Files here survive reboot.\n",
-            );
-        }
-
-        if recovered {
-            crate::log!(
-                "[ok] GenericFS recovered persistent volume: {} sectors mounted at /mnt\n",
-                sectors
-            );
-        } else {
-            crate::log!(
-                "[ok] GenericFS initialized persistent volume: {} sectors mounted at /mnt\n",
-                sectors
-            );
+            Err(error) => crate::log!("[warn] storage skipped: {}\n", error),
         }
     } else {
         crate::log!("[warn] no virtio block device; persistent /mnt not mounted\n");
@@ -157,6 +131,7 @@ pub fn mounts() -> Vec<MountInfo> {
         .mounts()
 }
 
+#[cfg(feature = "smoke")]
 fn verify_ramfs(vfs: &mut Vfs) {
     vfs.create_dir("/tmp/.vfs-smoke")
         .expect("VFS smoke mkdir failed");
@@ -177,23 +152,6 @@ fn verify_ramfs(vfs: &mut Vfs) {
         .expect("VFS smoke unlink failed");
     vfs.remove("/tmp/.vfs-smoke")
         .expect("VFS smoke rmdir failed");
-}
-
-fn seed_file(vfs: &mut Vfs, path: &str, data: &[u8]) {
-    match vfs.metadata(path) {
-        Ok(metadata) if metadata.kind == NodeKind::File => {
-            vfs.truncate(path, 0)
-                .unwrap_or_else(|error| panic!("failed to truncate {path}: {error}"));
-        }
-        Ok(_) => panic!("{path} exists but is not a file"),
-        Err(VfsError::NotFound) => {
-            vfs.create_file(path)
-                .unwrap_or_else(|error| panic!("failed to create {path}: {error}"));
-        }
-        Err(error) => panic!("failed to inspect {path}: {error}"),
-    }
-    vfs.write(path, 0, data)
-        .unwrap_or_else(|error| panic!("failed to seed {path}: {error}"));
 }
 
 fn with_vfs<T>(operation: impl FnOnce(&mut Vfs) -> Result<T, VfsError>) -> Result<T, VfsError> {
