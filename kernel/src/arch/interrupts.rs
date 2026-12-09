@@ -72,6 +72,8 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     let mut idt = InterruptDescriptorTable::new();
     idt.breakpoint.set_handler_fn(breakpoint);
     idt.divide_error.set_handler_fn(divide_error);
+    idt.x87_floating_point.set_handler_fn(divide_error);
+    idt.simd_floating_point.set_handler_fn(divide_error);
     idt.invalid_opcode.set_handler_fn(invalid_opcode);
     idt.general_protection_fault
         .set_handler_fn(general_protection);
@@ -83,7 +85,8 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
             .set_stack_index(DOUBLE_FAULT_IST);
     }
 
-    idt[TIMER_VECTOR].set_handler_fn(timer_interrupt);
+    // SAFETY: the assembly entry uses the interrupt frame to route ring-0 and ring-3 ticks.
+    unsafe { idt[TIMER_VECTOR].set_handler_addr(user::timer_entry_address()) };
     idt[KEYBOARD_VECTOR].set_handler_fn(keyboard_interrupt);
     idt[MOUSE_VECTOR].set_handler_fn(mouse_interrupt);
     // SAFETY: generic_int80_entry preserves the full interrupted register set,
@@ -108,6 +111,7 @@ pub fn init() {
         load_tss(GDT.5);
     }
     IDT.load();
+    user::init_context_state();
 }
 
 pub fn user_selectors() -> (u16, u16) {
@@ -116,7 +120,8 @@ pub fn user_selectors() -> (u16, u16) {
     (code, data)
 }
 
-extern "x86-interrupt" fn timer_interrupt(_frame: InterruptStackFrame) {
+#[no_mangle]
+extern "x86-interrupt" fn generic_kernel_timer_interrupt(_frame: InterruptStackFrame) {
     crate::arch::timer::interrupt();
     crate::arch::apic::eoi();
 }

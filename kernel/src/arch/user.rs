@@ -48,6 +48,26 @@ impl Exit {
     }
 }
 
+#[repr(C)]
+struct TrapFrame {
+    registers: [u64; 15],
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+#[repr(C, align(16))]
+struct UserContext {
+    frame: TrapFrame,
+    fx_state: [u8; 512],
+}
+
+#[no_mangle]
+static mut GENERIC_USER_CONTEXT: *mut UserContext = core::ptr::null_mut();
+#[no_mangle]
+static mut GENERIC_USER_PREEMPTED: u8 = 0;
 #[no_mangle]
 static mut GENERIC_USER_KERNEL_RSP: u64 = 0;
 #[no_mangle]
@@ -56,33 +76,7 @@ static mut GENERIC_USER_EXIT_CODE: u64 = 0;
 global_asm!(
     r#"
     .text
-    .global generic_enter_user
-    .type generic_enter_user,@function
-generic_enter_user:
-    push rbp
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov [r8], rsp
-
-    push rcx
-    push rsi
-    pushfq
-    pop rax
-    or rax, 0x200
-    push rax
-    push rdx
-    push rdi
-    iretq
-    .size generic_enter_user, .-generic_enter_user
-
-    .global generic_int80_entry
-    .type generic_int80_entry,@function
-generic_int80_entry:
-    cld
+    .macro PUSH_USER_REGISTERS
     push rax
     push rbx
     push rcx
@@ -98,6 +92,48 @@ generic_int80_entry:
     push r13
     push r14
     push r15
+    .endm
+
+    .global generic_enter_user
+    .type generic_enter_user,@function
+generic_enter_user:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov [rip + GENERIC_USER_KERNEL_RSP], rsp
+    mov [rip + GENERIC_USER_CONTEXT], rdi
+    fxrstor64 [rdi + {fx_offset}]
+    mov rsp, rdi
+    jmp .Lgeneric_restore_user_registers
+    .size generic_enter_user, .-generic_enter_user
+
+    .global generic_timer_entry
+    .type generic_timer_entry,@function
+generic_timer_entry:
+    test byte ptr [rsp + 8], 3
+    jz generic_kernel_timer_interrupt
+
+    cld
+    PUSH_USER_REGISTERS
+    mov rdi, [rip + GENERIC_USER_CONTEXT]
+    fxsave64 [rdi + {fx_offset}]
+    mov rsi, rsp
+    mov ecx, {frame_words}
+    rep movsq
+    mov byte ptr [rip + GENERIC_USER_PREEMPTED], 1
+    xor eax, eax
+    jmp .Lgeneric_return_to_kernel
+    .size generic_timer_entry, .-generic_timer_entry
+
+    .global generic_int80_entry
+    .type generic_int80_entry,@function
+generic_int80_entry:
+    cld
+    PUSH_USER_REGISTERS
 
     mov rdi, [rsp + 112]
     mov rsi, [rsp + 72]
@@ -111,6 +147,7 @@ generic_int80_entry:
 
     mov [rsp + 112], rax
 
+.Lgeneric_restore_user_registers:
     pop r15
     pop r14
     pop r13
@@ -147,17 +184,14 @@ generic_abort_user:
     pop rbp
     ret
     .size generic_abort_user, .-generic_abort_user
-"#
+"#,
+    fx_offset = const core::mem::offset_of!(UserContext, fx_state),
+    frame_words = const core::mem::size_of::<TrapFrame>() / 8,
 );
 
 unsafe extern "C" {
-    fn generic_enter_user(
-        user_rip: u64,
-        user_rsp: u64,
-        user_cs: u64,
-        user_ss: u64,
-        kernel_rsp_slot: *mut u64,
-    ) -> u64;
+    fn generic_enter_user(context: *mut UserContext) -> u64;
+    fn generic_timer_entry();
     fn generic_int80_entry();
     fn generic_abort_user(status: u64) -> !;
 }
@@ -166,6 +200,27 @@ unsafe extern "C" {
 pub struct Diagnostics {
     pub last_cpl: u8,
     pub last_exit: u64,
+}
+
+pub fn timer_entry_address() -> VirtAddr {
+    VirtAddr::new(generic_timer_entry as usize as u64)
+}
+
+pub fn init_context_state() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+
+    // SAFETY: this runs once on the bootstrap CPU before running any user context.
+    // Generic uses the x86-64 baseline x87/SSE state until extended state is supported.
+    unsafe {
+        Cr0::update(|flags| {
+            flags.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
+            flags.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
+        });
+        Cr4::update(|flags| {
+            flags.remove(Cr4Flags::OSXSAVE);
+            flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+        });
+    }
 }
 
 pub fn syscall_entry_address() -> VirtAddr {
@@ -179,28 +234,47 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
-pub fn enter(user_rip: u64, user_rsp: u64) -> Exit {
-    let (user_cs, user_ss) = crate::arch::interrupts::user_selectors();
-    let kernel_rsp_slot = core::ptr::addr_of_mut!(GENERIC_USER_KERNEL_RSP);
+pub fn enter(user_rip: u64, user_rsp: u64, mut on_tick: impl FnMut()) -> Exit {
+    let (cs, ss) = crate::arch::interrupts::user_selectors();
+    let mut context = UserContext {
+        frame: TrapFrame {
+            registers: [0; 15],
+            rip: user_rip,
+            cs: cs.into(),
+            rflags: 0x202,
+            rsp: user_rsp,
+            ss: ss.into(),
+        },
+        fx_state: [0; 512],
+    };
+    context.fx_state[..2].copy_from_slice(&0x037f_u16.to_le_bytes()); // x87 control word
+    context.fx_state[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes()); // MXCSR
 
-    let status = x86_64::instructions::interrupts::without_interrupts(|| {
-        LAST_CPL.store(0, Ordering::SeqCst);
-        LAST_FAULT.store(0, Ordering::SeqCst);
-        // SAFETY: the process loader mapped RIP and RSP in the active private CR3.
-        // TSS.RSP0 and the ring-3 selectors are initialized, and only this CPU runs userspace.
-        let status = unsafe {
-            generic_enter_user(
-                user_rip,
-                user_rsp,
-                user_cs as u64,
-                user_ss as u64,
-                kernel_rsp_slot,
-            )
-        };
-        // SAFETY: trap return restored this kernel continuation with interrupts masked.
-        unsafe { kernel_rsp_slot.write(0) };
-        status
-    });
+    let status = loop {
+        let event = x86_64::instructions::interrupts::without_interrupts(|| {
+            LAST_CPL.store(0, Ordering::SeqCst);
+            LAST_FAULT.store(0, Ordering::SeqCst);
+            // SAFETY: RIP, RSP and selectors are valid in the active private CR3.
+            // Trap assembly uses these pointers only until this same CPU returns here.
+            unsafe {
+                GENERIC_USER_PREEMPTED = 0;
+                let status = generic_enter_user(&mut context);
+                GENERIC_USER_KERNEL_RSP = 0;
+                GENERIC_USER_CONTEXT = core::ptr::null_mut();
+                if GENERIC_USER_PREEMPTED == 0 {
+                    Some(status)
+                } else {
+                    crate::arch::timer::interrupt();
+                    crate::arch::apic::eoi();
+                    None
+                }
+            }
+        });
+        if let Some(status) = event {
+            break status;
+        }
+        on_tick();
+    };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
     LAST_EXIT.store(status, Ordering::SeqCst);

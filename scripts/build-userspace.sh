@@ -24,6 +24,13 @@ if [[ "$mode" == smoke ]]; then
       -o "$out/fault-$fault" "$out/fault-$fault.o"
     binaries+=(--binary "fault-$fault" "$out/fault-$fault")
   done
+  for length in long short; do
+    "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"PREEMPT_${length}" \
+      -c userspace/bootstrap/preempt.S -o "$out/preempt-$length.o"
+    "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld \
+      -o "$out/preempt-$length" "$out/preempt-$length.o"
+    binaries+=(--binary "preempt-$length" "$out/preempt-$length")
+  done
 else
   gui="${GENERIC_GUI_ELF:-}"
   if [[ -z "$gui" && ( -n "${GENERIC_GUI_ROOT:-}" || -f ../generic-gui/Cargo.toml || -f .deps/generic-gui/Cargo.toml ) ]]; then

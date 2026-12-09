@@ -160,7 +160,7 @@ pub fn init() {
 
     spawn("kworker/0", housekeeping_task).expect("failed to spawn kernel worker");
     crate::log!(
-        "[ok] scheduler cooperative round-robin, {} KiB kernel stacks, {}-tick quantum\n",
+        "[ok] scheduler round-robin with ring-3 preemption, {} KiB kernel stacks, {}-tick quantum\n",
         STACK_BYTES / 1024,
         QUANTUM_TICKS
     );

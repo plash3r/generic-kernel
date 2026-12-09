@@ -248,6 +248,8 @@ if b"[ok] user exceptions isolated:" not in output:
     sys.exit(f"user exception isolation smoke FAILED; see build/{log_name}")
 if b"[ok] process released user pages and page tables" not in output:
     sys.exit(f"process memory reclamation smoke FAILED; see build/{log_name}")
+if b"[ok] timer preempted ring 3 and preserved registers and SSE" not in output:
+    sys.exit(f"user preemption smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:

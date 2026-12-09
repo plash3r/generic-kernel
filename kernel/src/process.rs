@@ -186,16 +186,7 @@ fn run_init_process() {
     };
 
     let kernel_space = crate::mm::active_address_space();
-    crate::mm::activate_address_space(process_space.handle())
-        .expect("failed to activate process CR3");
-    assert_eq!(crate::mm::active_address_space(), process_space.handle());
-    CURRENT_PID.store(pid, Ordering::SeqCst);
-
-    let exit = crate::arch::user::enter(entry, stack_top).status();
-
-    CURRENT_PID.store(0, Ordering::SeqCst);
-    crate::mm::activate_address_space(kernel_space).expect("failed to restore kernel CR3");
-    assert_eq!(crate::mm::active_address_space(), kernel_space);
+    let exit = run_user(pid, entry, stack_top, kernel_space, process_space.handle()).status();
     drop(process_space);
 
     {
@@ -233,6 +224,46 @@ pub fn fault_smoke_test() {
     assert_eq!(crate::mm::stats().physical_free, free);
     crate::log!("[ok] user exceptions isolated: invalid opcode, divide, page fault\n");
 }
+
+#[cfg(feature = "smoke")]
+mod preemption_smoke {
+    use super::*;
+    use crate::arch::user::Exit;
+
+    static LONG_STARTED: AtomicBool = AtomicBool::new(false);
+    static LONG_DONE: AtomicBool = AtomicBool::new(false);
+    static SHORT_DONE: AtomicBool = AtomicBool::new(false);
+
+    fn long() {
+        LONG_STARTED.store(true, Ordering::SeqCst);
+        assert_eq!(run_program("/bin/preempt-long", 1), Ok(Exit::Status(0)));
+        assert!(SHORT_DONE.load(Ordering::SeqCst));
+        LONG_DONE.store(true, Ordering::SeqCst);
+    }
+
+    fn short() {
+        assert!(LONG_STARTED.load(Ordering::SeqCst));
+        assert_eq!(run_program("/bin/preempt-short", 1), Ok(Exit::Status(0)));
+        SHORT_DONE.store(true, Ordering::SeqCst);
+    }
+
+    pub fn run() {
+        crate::task::spawn("smoke/user-long", long).expect("long user task");
+        crate::task::spawn("smoke/user-short", short).expect("short user task");
+        let deadline = crate::arch::timer::ticks() + 5 * crate::arch::timer::HZ;
+        while !LONG_DONE.load(Ordering::SeqCst) {
+            assert!(
+                crate::arch::timer::ticks() < deadline,
+                "user preemption timed out"
+            );
+            crate::task::sleep_ticks(1);
+        }
+        crate::log!("[ok] timer preempted ring 3 and preserved registers and SSE\n");
+    }
+}
+
+#[cfg(feature = "smoke")]
+pub use preemption_smoke::run as preemption_smoke_test;
 
 fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, &'static str> {
     const STACK_TOP: u64 = 0x0000_0000_0400_0000;
@@ -282,10 +313,6 @@ fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, 
         process.state = ProcessState::Running;
     }
 
-    crate::mm::activate_address_space(process_space.handle())
-        .map_err(|_| "failed to activate graphical shell CR3")?;
-    CURRENT_PID.store(pid, Ordering::SeqCst);
-
     if path == "/bin/generic-gui" {
         crate::log!(
             "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
@@ -295,11 +322,13 @@ fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, 
         );
     }
 
-    let exit = crate::arch::user::enter(image.entry(), STACK_TOP);
-
-    CURRENT_PID.store(0, Ordering::SeqCst);
-    crate::mm::activate_address_space(kernel_space)
-        .expect("failed to restore kernel CR3 after graphical shell");
+    let exit = run_user(
+        pid,
+        image.entry(),
+        STACK_TOP,
+        kernel_space,
+        process_space.handle(),
+    );
     drop(process_space);
 
     {
@@ -313,6 +342,28 @@ fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, 
     }
     LAST_EXIT.store(exit.status(), Ordering::SeqCst);
     Ok(exit)
+}
+
+fn run_user(
+    pid: u64,
+    entry: u64,
+    stack_top: u64,
+    kernel: crate::mm::AddressSpace,
+    user: crate::mm::AddressSpace,
+) -> crate::arch::user::Exit {
+    fn activate(pid: u64, space: crate::mm::AddressSpace) {
+        crate::mm::activate_address_space(space).expect("process CR3 is valid");
+        CURRENT_PID.store(pid, Ordering::SeqCst);
+    }
+
+    activate(pid, user);
+    let exit = crate::arch::user::enter(entry, stack_top, || {
+        activate(0, kernel);
+        crate::task::checkpoint();
+        activate(pid, user);
+    });
+    activate(0, kernel);
+    exit
 }
 
 pub fn diagnostics() -> Diagnostics {
