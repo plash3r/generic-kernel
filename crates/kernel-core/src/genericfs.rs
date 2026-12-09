@@ -85,6 +85,7 @@ impl GenericFs {
         {
             return Err(VfsError::CorruptFilesystem);
         }
+        fs.used_extents()?;
         Ok(fs)
     }
 
@@ -177,69 +178,89 @@ impl GenericFs {
         Ok(inode)
     }
 
-    fn find_extent(&self, sectors: u64, exclude: Inode) -> Result<u64, VfsError> {
-        if sectors == 0 {
-            return Ok(0);
-        }
-
+    fn used_extents(&self) -> Result<Vec<(u64, u64)>, VfsError> {
         let mut used = Vec::new();
         for inode in 2..=INODE_COUNT as u64 {
-            if inode == exclude {
+            let entry = self.read_inode(inode)?;
+            if entry.kind != 1 {
                 continue;
             }
-            let entry = self.read_inode(inode)?;
-            if entry.kind == 1 && entry.sector_count != 0 {
-                used.push((
-                    entry.start_sector,
-                    entry.start_sector + entry.sector_count as u64,
-                ));
+            if entry.len > entry.sector_count as u64 * SECTOR_SIZE as u64 {
+                return Err(VfsError::CorruptFilesystem);
+            }
+            if entry.sector_count != 0 {
+                let end = entry
+                    .start_sector
+                    .checked_add(entry.sector_count as u64)
+                    .filter(|&end| end <= self.device.sector_count())
+                    .ok_or(VfsError::CorruptFilesystem)?;
+                if entry.start_sector < DATA_START {
+                    return Err(VfsError::CorruptFilesystem);
+                }
+                used.push((entry.start_sector, end));
             }
         }
         used.sort_unstable_by_key(|extent| extent.0);
+        if used.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(VfsError::CorruptFilesystem);
+        }
+        Ok(used)
+    }
 
+    fn find_extent(&self, sectors: u64, used: &[(u64, u64)]) -> Result<u64, VfsError> {
         let mut candidate = DATA_START;
-        for (start, end) in used {
-            if candidate + sectors <= start {
+        for &(start, end) in used {
+            if sectors <= start - candidate {
                 return Ok(candidate);
             }
-            candidate = candidate.max(end);
+            candidate = end;
         }
-        if candidate + sectors <= self.device.sector_count() {
+        if sectors <= self.device.sector_count() - candidate {
             Ok(candidate)
         } else {
             Err(VfsError::NoSpace)
         }
     }
 
-    fn ensure_capacity(
-        &self,
-        inode: Inode,
-        entry: &mut DiskInode,
-        needed: u64,
-    ) -> Result<(), VfsError> {
-        if needed <= entry.sector_count as u64 {
+    fn ensure_capacity(&self, entry: &mut DiskInode, needed: u64) -> Result<(), VfsError> {
+        let current = entry.sector_count as u64;
+        if needed <= current {
             return Ok(());
         }
+        let new_count = u32::try_from(needed).map_err(|_| VfsError::NoSpace)?;
+        let used = self.used_extents()?;
+        let old_end = entry.start_sector + current;
+        let next_extent = used
+            .iter()
+            .find(|&&(start, _)| start >= old_end)
+            .map_or(self.device.sector_count(), |&(start, _)| start);
+        let new_start = if current != 0 && needed - current <= next_extent - old_end {
+            entry.start_sector
+        } else {
+            // Keep the entire old extent reserved until the inode is updated.
+            self.find_extent(needed, &used)?
+        };
 
-        let new_start = self.find_extent(needed, inode)?;
+        if new_start != entry.start_sector {
+            for sector in 0..current {
+                let mut buffer = [0u8; SECTOR_SIZE];
+                self.device
+                    .read_sector(entry.start_sector + sector, &mut buffer)
+                    .map_err(map_block)?;
+                self.device
+                    .write_sector(new_start + sector, &buffer)
+                    .map_err(map_block)?;
+            }
+        }
         let zero = [0u8; SECTOR_SIZE];
-        for sector in 0..needed {
+        for sector in current..needed {
             self.device
                 .write_sector(new_start + sector, &zero)
                 .map_err(map_block)?;
         }
-        for sector in 0..entry.sector_count as u64 {
-            let mut buffer = [0u8; SECTOR_SIZE];
-            self.device
-                .read_sector(entry.start_sector + sector, &mut buffer)
-                .map_err(map_block)?;
-            self.device
-                .write_sector(new_start + sector, &buffer)
-                .map_err(map_block)?;
-        }
 
         entry.start_sector = new_start;
-        entry.sector_count = u32::try_from(needed).map_err(|_| VfsError::NoSpace)?;
+        entry.sector_count = new_count;
         Ok(())
     }
 
@@ -354,7 +375,7 @@ impl FileSystem for GenericFs {
             .checked_add(data.len())
             .ok_or(VfsError::OffsetOverflow)?;
         let needed = sectors_for_len(end);
-        self.ensure_capacity(inode, &mut entry, needed)?;
+        self.ensure_capacity(&mut entry, needed)?;
 
         let old_len = usize::try_from(entry.len).map_err(|_| VfsError::OffsetOverflow)?;
         if offset > old_len {
@@ -389,7 +410,7 @@ impl FileSystem for GenericFs {
             return Err(VfsError::IsDirectory);
         }
 
-        self.ensure_capacity(inode, &mut entry, sectors_for_len(len))?;
+        self.ensure_capacity(&mut entry, sectors_for_len(len))?;
         let old_len = usize::try_from(entry.len).map_err(|_| VfsError::OffsetOverflow)?;
         if len > old_len {
             self.zero_range(&entry, old_len, len)?;
@@ -414,11 +435,7 @@ impl FileSystem for GenericFs {
 }
 
 fn sectors_for_len(len: usize) -> u64 {
-    if len == 0 {
-        0
-    } else {
-        ((len + SECTOR_SIZE - 1) / SECTOR_SIZE) as u64
-    }
+    len.div_ceil(SECTOR_SIZE) as u64
 }
 
 fn inode_index(inode: Inode) -> Result<usize, VfsError> {
@@ -497,11 +514,13 @@ mod tests {
     use super::*;
     use crate::vfs::Vfs;
     use alloc::{sync::Arc, vec};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     struct SharedMemoryBlock {
         sectors: u64,
         bytes: Arc<Mutex<Vec<u8>>>,
+        fail_write_at: Arc<AtomicU64>,
     }
 
     impl BlockDevice for SharedMemoryBlock {
@@ -526,6 +545,9 @@ mod tests {
             if sector >= self.sectors {
                 return Err(BlockError::OutOfRange);
             }
+            if sector == self.fail_write_at.load(Ordering::Relaxed) {
+                return Err(BlockError::Io);
+            }
             let start = sector as usize * SECTOR_SIZE;
             self.bytes.lock().unwrap()[start..start + SECTOR_SIZE].copy_from_slice(buffer);
             Ok(())
@@ -538,6 +560,7 @@ mod tests {
             Box::new(SharedMemoryBlock {
                 sectors: 256,
                 bytes: bytes.clone(),
+                fail_write_at: Arc::new(AtomicU64::new(u64::MAX)),
             }),
             bytes,
         )
@@ -570,10 +593,63 @@ mod tests {
         let device: Box<dyn BlockDevice> = Box::new(SharedMemoryBlock {
             sectors: 256,
             bytes,
+            fail_write_at: Arc::new(AtomicU64::new(u64::MAX)),
         });
         let fs = GenericFs::mount(device).unwrap();
         let vfs = Vfs::new(Box::new(fs));
         assert_eq!(vfs.read_all("/etc/config").unwrap(), b"persistent");
+    }
+
+    #[test]
+    fn growth_preserves_data_in_place_and_when_relocated() {
+        let (device, _) = device();
+        let fs = GenericFs::format(device).unwrap();
+        let mut vfs = Vfs::new(Box::new(fs));
+        vfs.create_file("/a").unwrap();
+        let original = vec![0xA5; SECTOR_SIZE];
+        let second = vec![0xB6; SECTOR_SIZE];
+        vfs.write("/a", 0, &original).unwrap();
+        vfs.write("/a", SECTOR_SIZE, &second).unwrap();
+        vfs.create_file("/b").unwrap();
+        vfs.write("/b", 0, &second).unwrap();
+        vfs.write("/a", 2 * SECTOR_SIZE, b"end").unwrap();
+
+        let mut expected = original;
+        expected.extend_from_slice(&second);
+        expected.extend_from_slice(b"end");
+        assert_eq!(vfs.read_all("/a").unwrap(), expected);
+        assert_eq!(vfs.read_all("/b").unwrap(), second);
+    }
+
+    #[test]
+    fn failed_relocation_keeps_the_old_extent() {
+        let bytes = Arc::new(Mutex::new(vec![0u8; 256 * SECTOR_SIZE]));
+        let fail_write_at = Arc::new(AtomicU64::new(u64::MAX));
+        let fs = GenericFs::format(Box::new(SharedMemoryBlock {
+            sectors: 256,
+            bytes: Arc::clone(&bytes),
+            fail_write_at: Arc::clone(&fail_write_at),
+        }))
+        .unwrap();
+        let mut vfs = Vfs::new(Box::new(fs));
+        vfs.create_file("/a").unwrap();
+        vfs.write("/a", 0, b"preserve me").unwrap();
+        vfs.create_file("/b").unwrap();
+        vfs.write("/b", 0, b"neighbor").unwrap();
+
+        fail_write_at.store(DATA_START + 3, Ordering::Relaxed);
+        assert_eq!(vfs.write("/a", SECTOR_SIZE, b"new"), Err(VfsError::Io));
+        drop(vfs);
+
+        let fs = GenericFs::mount(Box::new(SharedMemoryBlock {
+            sectors: 256,
+            bytes,
+            fail_write_at,
+        }))
+        .unwrap();
+        let vfs = Vfs::new(Box::new(fs));
+        assert_eq!(vfs.read_all("/a").unwrap(), b"preserve me");
+        assert_eq!(vfs.read_all("/b").unwrap(), b"neighbor");
     }
 
     #[test]
