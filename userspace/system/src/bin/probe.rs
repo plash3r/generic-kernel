@@ -71,6 +71,7 @@ extern "C" fn generic_main() -> ! {
     verify_threads();
     verify_blocking_pipes();
     verify_storage();
+    verify_fat32();
     verify_permissions();
 
     assert_eq!(call(SYS_INPUT_FLUSH, 0, 0, 0), 0);
@@ -756,6 +757,61 @@ fn verify_storage() {
         assert_eq!(&buffer[..marker.len()], marker);
         release_fd(fd);
         print(b"GENERIC UAPI: recovered the storage marker\n");
+    }
+}
+
+fn verify_fat32() {
+    // This file is written to the fixture with mtools on the host.
+    let seed = path_call(SYS_OPEN, b"/mnt/host long name.txt", OPEN_READ);
+    if seed == ENOENT {
+        return;
+    }
+    assert!(!is_error(seed));
+    let mut buffer = [0; 1024];
+    let len = read(SYS_READ, seed, &mut buffer);
+    assert_eq!(len, 17);
+    assert_eq!(&buffer[..17], b"fat32-host-marker");
+    release_fd(seed);
+
+    let directory = b"/mnt/Guest data";
+    let path = b"/mnt/Guest data/Guest long marker.bin";
+    let fd = path_call(SYS_OPEN, path, OPEN_READ);
+    if fd == ENOENT {
+        assert_eq!(path_call(SYS_MKDIR, directory, 0), 0);
+        let temp = b"/mnt/Guest data/deleted temporary file.bin";
+        let opened = path_call(SYS_OPEN, temp, OPEN_CREATE | OPEN_WRITE);
+        assert!(!is_error(opened));
+        assert_eq!(write(opened, &[0xA5; 1024]), 1024);
+        release_fd(opened);
+        assert_eq!(path_call(SYS_REMOVE, temp, 0), 0);
+        assert_eq!(path_call(SYS_KIND, temp, 0), ENOENT);
+
+        let marker = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_READ | OPEN_WRITE);
+        assert!(!is_error(marker));
+        assert_eq!(call(SYS_SEEK, marker, 900, 0), 900);
+        assert_eq!(write(marker, &[0x47; 700]), 700);
+        assert_eq!(call(SYS_SEEK, marker, 896, 0), 896);
+        assert_eq!(read(SYS_READ, marker, &mut buffer[..8]), 8);
+        assert_eq!(buffer[..8], [0, 0, 0, 0, 0x47, 0x47, 0x47, 0x47]);
+        release_fd(marker);
+        let truncated = path_call(SYS_OPEN, path, OPEN_WRITE | OPEN_TRUNCATE);
+        assert!(!is_error(truncated));
+        assert_eq!(write(truncated, b"generic-fat32-persisted"), 23);
+        release_fd(truncated);
+        print(b"GENERIC UAPI: FAT32 changes written\n");
+    } else {
+        assert!(!is_error(fd));
+        assert_eq!(read(SYS_READ, fd, &mut buffer), 23);
+        assert_eq!(&buffer[..23], b"generic-fat32-persisted");
+        release_fd(fd);
+        let directory = path_call(SYS_OPEN, directory, OPEN_READ);
+        assert!(!is_error(directory));
+        let size = read(SYS_READDIR, directory, &mut buffer);
+        assert_eq!(size, 21);
+        assert_eq!(&buffer[..21], b"Guest long marker.bin");
+        assert_eq!(read(SYS_READDIR, directory, &mut buffer), 0);
+        release_fd(directory);
+        print(b"GENERIC UAPI: FAT32 changes recovered\n");
     }
 }
 

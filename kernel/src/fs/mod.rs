@@ -1,12 +1,13 @@
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use kernel_core::{
     block::BlockDevice,
+    fat32::Fat32,
     genericfs::GenericFs,
     initramfs::{boot_options, create_system_directories, unpack, SYSTEM_DIRECTORIES},
     partition::{discover, PartitionDevice},
     vfs::{
-        normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, Owner, Permissions,
-        RamFs, Vfs, VfsError,
+        normalize_path, DirEntry, FileSystem, Metadata, MountInfo, NodeKind, OpenNode, Owner,
+        Permissions, RamFs, Vfs, VfsError,
     },
 };
 use spin::Mutex;
@@ -156,12 +157,30 @@ fn mount_storage(vfs: &mut Vfs, device: Box<dyn BlockDevice>) {
 
 fn mount_volume(vfs: &mut Vfs, path: &str, device: Box<dyn BlockDevice>) -> Result<(), VfsError> {
     let sectors = device.sector_count();
-    let filesystem = GenericFs::mount(device)?;
+    let mut header = [0; kernel_core::block::SECTOR_SIZE];
+    device
+        .read_sector(0, &mut header)
+        .map_err(|_| VfsError::Io)?;
+    let filesystem: Box<dyn FileSystem> = if header.starts_with(b"GENFS1\0\0") {
+        Box::new(GenericFs::mount(device)?)
+    } else {
+        Box::new(Fat32::mount(device)?)
+    };
+    let filesystem_name = filesystem.name();
     if path != "/mnt" {
         vfs.create_dir(path)?;
     }
-    vfs.mount(path, Box::new(filesystem))?;
-    crate::log!("[ok] GenericFS mounted at {}: {} sectors\n", path, sectors);
+    vfs.mount(path, filesystem)?;
+    if filesystem_name == "genericfs" {
+        crate::log!("[ok] GenericFS mounted at {}: {} sectors\n", path, sectors);
+    } else {
+        crate::log!(
+            "[ok] {} mounted at {}: {} sectors\n",
+            filesystem_name,
+            path,
+            sectors
+        );
+    }
 
     #[cfg(feature = "smoke")]
     if path == "/mnt" {

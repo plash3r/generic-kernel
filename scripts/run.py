@@ -51,8 +51,8 @@ parser.add_argument(
 parser.add_argument("--storage-image", type=Path, help="attach an explicit raw virtio-blk image")
 parser.add_argument(
     "--expect-storage",
-    choices=("fixture", "recovered", "skipped"),
-    help="assert that the guest read the storage fixture or skipped an unknown image",
+    choices=("fixture", "recovered", "fat32-write", "fat32-recover", "skipped"),
+    help="assert that the guest used the requested storage fixture or skipped an unknown image",
 )
 args = parser.parse_args()
 
@@ -85,6 +85,8 @@ elif args.rootfs and storage is None:
     storage = root / "build" / "generic-rootfs.img"
 if args.expect_storage and storage is None:
     parser.error("--expect-storage requires a storage image")
+if args.expect_storage and args.expect_storage.startswith("fat32-") and not args.smoke:
+    parser.error("FAT32 fixtures require --smoke")
 if args.expect_storage and (args.graphical or args.debug):
     parser.error("--expect-storage uses a bounded headless boot")
 
@@ -93,6 +95,7 @@ if not qemu:
     sys.exit("qemu-system-x86_64 not found; install QEMU")
 
 firmware = None
+firmware_vars = None
 if not args.bios:
     firmware = os.environ.get("OVMF_CODE")
     if not firmware:
@@ -113,6 +116,16 @@ if not args.bios:
         )
     if not firmware or not Path(firmware).is_file():
         sys.exit("set OVMF_CODE to an OVMF firmware file")
+    vars_override = os.environ.get("OVMF_VARS")
+    if vars_override:
+        firmware_vars = Path(vars_override)
+        if not firmware_vars.is_file():
+            sys.exit("set OVMF_VARS to a matching OVMF variables template")
+    else:
+        vars_name = "OVMF_VARS_4M.fd" if "4M" in Path(firmware).name else "OVMF_VARS.fd"
+        sibling = Path(firmware).with_name(vars_name)
+        if sibling.is_file():
+            firmware_vars = sibling
 
 mode = "smoke" if args.smoke else "debug" if args.debug else "release"
 stem = "generic" if mode == "release" else f"generic-{mode}"
@@ -140,7 +153,12 @@ cmd = [
 ]
 
 if firmware is not None:
-    cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={firmware}"]
+    firmware_path = firmware.replace(",", ",,")
+    cmd += ["-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={firmware_path}"]
+    if firmware_vars is not None:
+        # Keep UEFI variables off the guest's data disk and leave the template untouched.
+        vars_path = str(firmware_vars).replace(",", ",,")
+        cmd += ["-drive", f"if=pflash,unit=1,format=raw,snapshot=on,file={vars_path}"]
 
 if args.iso:
     cmd += ["-cdrom", str(image), "-boot", "d"]
@@ -333,8 +351,13 @@ else:
 (root / "build" / log_name).write_bytes(output)
 sys.stdout.buffer.write(output)
 if args.expect_storage == "skipped":
-    if b"[warn] storage skipped:" not in output or b"[ok] GenericFS mounted" in output:
+    if b"[warn] storage skipped:" not in output or b" mounted at /mnt:" in output:
         sys.exit(f"unknown storage was not skipped; see build/{log_name}")
+elif args.expect_storage in ("fat32-write", "fat32-recover"):
+    action = b"written" if args.expect_storage == "fat32-write" else b"recovered"
+    marker = b"GENERIC UAPI: FAT32 changes " + action
+    if b"[ok] fat32 mounted at /mnt:" not in output or marker not in output:
+        sys.exit(f"FAT32 storage smoke FAILED; see build/{log_name}")
 elif args.expect_storage in ("fixture", "recovered"):
     if b"[ok] GenericFS read the storage fixture" not in output:
         sys.exit(f"storage fixture was not read; see build/{log_name}")
@@ -394,7 +417,8 @@ if b"GENERIC UAPI: blocking pipe wakeups verified" not in output:
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:
-    if b"[ok] GenericFS mounted at /mnt:" not in output:
+    mounts = (b"[ok] GenericFS mounted at /mnt:", b"[ok] fat32 mounted at /mnt:")
+    if not any(marker in output for marker in mounts):
         sys.exit(f"storage smoke FAILED; see build/{log_name}")
 
 if args.iso:
@@ -404,6 +428,6 @@ if args.iso:
         "boot, APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console, physical RAM and breakpoint"
     )
 elif storage is not None:
-    print("smoke PASSED with APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console and persistent virtio-blk GenericFS")
+    print("smoke PASSED with APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console and persistent virtio-blk storage")
 else:
     print("smoke PASSED from disk: boot, APIC/timer, scheduler, isolated userspace ELF/ring3, framebuffer console, physical RAM and breakpoint")

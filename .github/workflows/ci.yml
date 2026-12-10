@@ -36,7 +36,7 @@ jobs:
           ref: 1e8b198d42e270ce6aabdbc1f0a22609abba40e3
           path: .deps/generic-gui
       - name: Emulator, ISO and LLVM tools
-        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-system-x86 ovmf xorriso nasm
+        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-system-x86 ovmf xorriso nasm dosfstools mtools
       - name: Generic GUI userspace bridge
         run: |
           test "$(cat userspace/gui/REVISION)" = "1e8b198d42e270ce6aabdbc1f0a22609abba40e3"
@@ -53,6 +53,23 @@ jobs:
           bash scripts/storage.sh fixture 16M
           python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
           python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage recovered
+      - name: FAT32 interoperability
+        run: |
+          truncate -s 64M build/fat32.img
+          mkfs.fat -F 32 -s 1 build/fat32.img
+          printf 'fat32-host-marker' > build/fat32-host.txt
+          mcopy -i build/fat32.img build/fat32-host.txt '::/Host Long Name.txt'
+          python3 scripts/run.py --smoke --storage-image build/fat32.img --expect-storage fat32-write
+          sha256sum build/fat32.img > build/fat32-written.sha256
+          python3 scripts/run.py --smoke --storage-image build/fat32.img --expect-storage fat32-recover
+          sha256sum -c build/fat32-written.sha256
+          mtype -i build/fat32.img '::/Guest data/Guest long marker.bin' > build/fat32-guest.txt
+          printf 'generic-fat32-persisted' | cmp - build/fat32-guest.txt
+          fsck.fat -n build/fat32.img
+          for scheme in mbr gpt; do
+            python3 tests/partition_fixture.py "$scheme" build/fat32.img "build/fat32-$scheme.img"
+            python3 scripts/run.py --smoke --storage-image "build/fat32-$scheme.img" --expect-storage fat32-recover
+          done
       - name: GPT and MBR storage smoke
         run: |
           for scheme in mbr gpt; do

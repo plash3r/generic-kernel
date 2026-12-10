@@ -30,6 +30,21 @@ An attempt to change ownership or mode on version 1 returns `ENOSYS`.
 Version 1 volumes retain their format across mounts. Use a newly formatted
 image and copy files to migrate.
 
+## FAT32 data volumes
+
+Generic can mount a FAT32 volume from an entire VirtIO device or a GPT/MBR
+partition. It reads and creates VFAT long names and 8.3 aliases, looks up names
+case-insensitively, and supports file reads, writes, zero-filled growth,
+truncation, directory creation, listing and removal. The boot path probes
+existing metadata. Linux tools can format or populate a volume before boot.
+The persistent system root still uses GenericFS.
+
+FAT32 volumes use 512-byte logical sectors and clusters up to 32 KiB.
+The filesystem presents fixed root ownership and synthetic access modes.
+Chain indexes are limited to 65,536 clusters per file or directory under the
+current kernel heap budget. Directory listings and short-name indexes have a
+256 KiB working budget. FAT32 updates are synchronous and unjournaled.
+
 ## virtio-blk
 
 The x86_64 driver discovers the transitional virtio block PCI device through
@@ -96,7 +111,12 @@ second boot:
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage recovered
 
-CI also reads the same fixture from bounded MBR and GPT partitions. It boots the normal image with blank and unknown writable disks attached
+CI also reads the same fixture from bounded MBR and GPT partitions. The FAT32
+test formats a volume with `mkfs.fat`, writes a seed file with `mcopy` and
+checks the data written by Generic with `mtype` and `fsck.fat -n`. It also
+boots with the same volume inside GPT and MBR partitions. QEMU uses a snapshot
+of the matching OVMF variables template so UEFI settings stay off the data
+disk. Set `OVMF_VARS` when the template is stored outside the firmware directory. It boots the normal image with blank and unknown writable disks attached
 and compares their SHA-256 hashes before and after boot. Persistent-root
 checks boot raw, MBR and GPT images, recover file contents and access modes
 after reboot, and verify that an invalid root falls back without disk changes.

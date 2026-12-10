@@ -46,7 +46,16 @@ pub fn discover(device: &dyn BlockDevice) -> Result<Option<Vec<Partition>>, Part
             .or_else(|_| parse_gpt(device, last, 1))
             .map(Some);
     }
-    parse_mbr(device, entries).map(Some)
+    match parse_mbr(device, entries) {
+        Ok(partitions) if !partitions.is_empty() => Ok(Some(partitions)),
+        Ok(_) => Ok(None),
+        Err(PartitionError::Invalid)
+            if crate::fat32::is_volume_boot_sector(&sector, device.sector_count()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub struct PartitionDevice {

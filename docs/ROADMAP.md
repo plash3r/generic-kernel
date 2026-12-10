@@ -27,8 +27,9 @@
    process exit, byte/string output, allocation and panic path.
 7. Storage — GenericFS v2 stores inode ownership and access modes and can mount
    v1 volumes. GPT/MBR partition views, an explicit formatter, opt-in persistent
-   root and tmpfs/devfs/procfs/sysfs are in place. Ext2/ext4/FAT32, GenericFS
-   scaling, journaling, page cache/writeback and more block transports remain
+   root and tmpfs/devfs/procfs/sysfs are in place. FAT32 data volumes support
+   reads, writes and VFAT names. Ext2/ext4, GenericFS scaling, journaling,
+   page cache/writeback and more block transports remain
    future work.
 8. User environment: shell, utilities, IPC and system services.
 9. Networking and hardware qualification: PCI, virtio-net, real devices,
