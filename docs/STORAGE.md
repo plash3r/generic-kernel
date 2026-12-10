@@ -74,12 +74,13 @@ volume is skipped, leaving the initramfs available.
 
 ## Acceptance test
 
-Create an isolated image with a known fixture file and verify that the kernel
-can read it after two boots:
+Create an isolated image with a known fixture file. A smoke-only userspace
+program writes a marker after checking the fixture and reads that marker on the
+second boot:
 
     bash scripts/storage.sh fixture 16M
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
-    python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
+    python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage recovered
 
 CI also reads the same fixture from bounded MBR and GPT partitions. It boots the normal image with blank and unknown writable disks attached
 and compares their SHA-256 hashes before and after boot.

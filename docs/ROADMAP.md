@@ -13,31 +13,20 @@
    routing, IRQ-driven PS/2 keyboard/mouse input, a 100 Hz PIT system timer and
    monotonic tick/millisecond clock. Remaining: LAPIC/TSC timer calibration,
    richer clock sources and SMP interrupt routing.
-4. Tasks — in progress: cooperative round-robin kernel threads with dedicated
-   stacks, context switching, sleeping, timer-driven reschedule requests and
-   scheduler diagnostics are working. Remaining: hard IRQ preemption, SMP,
-   per-CPU run queues/state and synchronization.
-5. Isolation — in progress: DPL3 GDT segments, TSS RSP0, USER_ACCESSIBLE
-   RX/RW+NX pages, a validated int 0x80 syscall boundary, ELF64 parser/loader
-   and a real /bin/init ELF launched from initramfs are working. Each process
-   now gets a private CR3 and a deep-cloned private page-table tree; user
-   mappings never modify the kernel page-table tree. This conservative model
-   works with the bootloader's existing low-half mappings. A process table
-   tracks CR3, entry point and lifecycle, and /bin/init now runs as a
-   scheduler-owned task with ready/running/exited transitions. Remaining:
-   preemptive multi-process scheduling, address-space teardown/refcounting, a
-   more memory-efficient shared supervisor kernel half and a long-lived
-   init/userspace runtime.
-   Bounded copyin/copyout, stdout/stderr write, display discovery/present and
-   normalized input polling are working. The first Generic GUI userspace ELF
-   can boot in its own private CR3. Remaining: task-owned process context,
-   blocking waits, address-space teardown and general FD/VFS APIs.
+4. Tasks and processes — single-CPU round-robin preempts user processes
+   on PIT ticks. Dedicated kernel stacks and private CR3 roots are reclaimed
+   after exit. Remaining: native user threads, SMP and extended CPU state.
+5. Userspace — PID 1 supervises and reaps services, including the serial shell
+   and optional Generic GUI. The native ABI has image replacement, dynamic
+   descriptors, UID/GID, pipes, termination signals and anonymous VMA memory.
+   Remaining: fork/COW, complete signal handling, shared and file-backed VM,
+   blocking IPC and Linux ELF/ABI integration.
 6. Recontrol userspace runtime: no_std Generic runtime, stable syscall ABI,
    process exit, byte/string output, allocation and panic path.
-7. Storage — working foundation: generic VFS, generated initramfs, block-device
-   API, x86_64 legacy virtio-blk and persistent GenericFS mounted at /mnt.
-   Remaining for production storage: interrupt-driven I/O, AHCI/NVMe or
-   VirtIO-SCSI, journaling/fsck, permissions and page cache/writeback.
+7. Storage — GenericFS v1, GPT/MBR partition views, an explicit image
+   formatter and mounted tmpfs/devfs/procfs/sysfs are in place. Remaining:
+   GenericFS v2 migration, ext2/ext4/FAT32, full inode permissions, journaling,
+   page cache/writeback and more block transports.
 8. User environment: shell, utilities, IPC and system services.
 9. Networking and hardware qualification: PCI, virtio-net, real devices,
    fuzzing and security review.

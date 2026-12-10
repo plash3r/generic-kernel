@@ -1,6 +1,6 @@
 # KERNEL command
 
-`KERNEL` is the primary system command for Generic's kernel console. Kernel
+`KERNEL` is the primary system command for the debug framebuffer console. Kernel
 settings, kernel status and machine-control operations live below this single
 command tree instead of being spread across unrelated top-level commands.
 

@@ -1,5 +1,7 @@
 # Generic interactive console
 
+The normal image uses a serial shell in userspace. This document describes the framebuffer console retained as a fallback in the debug image.
+
 Generic kernel provides an interrupt-driven text console rendered into the boot
 framebuffer.
 

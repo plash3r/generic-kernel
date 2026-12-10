@@ -7,8 +7,8 @@ error values. The native call numbering is independent of Linux x86_64.
 
 The first six calls retain their original numbers and data formats. They cover
 exit, ticks, write, display information and presentation, and input polling.
-The additional calls support serial and file reads, spawning an absolute
-static ELF path, waiting for a child, pausing until a scheduler tick, file
+The additional calls support serial and file reads, spawning or replacing the process image with a static ELF at an absolute
+path, waiting for a child, pausing until a scheduler tick, file
 descriptors, basic filesystem operations, UID/GID and power controls. Pointer
 ranges are validated against the current address space. The native wait call
 reaps a child after copying its status successfully, and PID 0 selects any
@@ -36,7 +36,9 @@ Copy-on-Write and shared mappings remain future work.
 
 File descriptors are dynamic and inherited by spawned children. Duplicates
 share an offset. An inode in use through a descriptor currently rejects
-unlink. UID/GID changes from root are supported, and device controls and
-filesystem mutation are restricted. Per-inode access modes, general signal
-delivery, fork/exec, a Linux stack/ELF personality and extended CPU state
-remain future work.
+unlink. Anonymous pipes share data across inherited descriptors and report
+`EAGAIN` for operations that would block. `SIGKILL` and default termination
+for `SIGTERM` are delivered at safe scheduling boundaries. UID/GID changes
+from root are supported, and device controls and filesystem mutation are
+restricted. Per-inode access modes, signal handlers and masks, fork, native
+threads, a Linux stack/ELF personality and extended CPU state remain future work.

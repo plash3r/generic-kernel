@@ -27,32 +27,23 @@ The x86_64 path provides a no_std Rust kernel with:
 - heap allocation/deallocation smoke validation;
 - ACPI RSDT/XSDT/MADT discovery with Generic-owned xAPIC/IOAPIC MMIO mappings;
 - interrupt-routed PIT 100 Hz system timer;
-- cooperative round-robin kernel scheduler with dedicated stacks, sleep/wake,
-  timer-driven reschedule requests and runtime task diagnostics;
-- first ring 3 boundary: user GDT/TSS state, USER_ACCESSIBLE RX/RW+NX pages and
-  an int 0x80 syscall path that returns safely to the kernel;
-- ELF64 userspace loader plus a generated `/bin/init` ELF in initramfs and a
-  minimal process table tracking its CPL3 execution/exit;
-- per-process CR3 isolation with a deep-cloned private page-table tree; user
-  mappings cannot mutate the kernel's active page tables;
-- scheduler-owned /bin/init execution with explicit ready/running/exited process
-  lifecycle on a dedicated kernel task;
-- bounded page-table-validated userspace pointers plus the first byte-oriented
-  `write(fd, ptr, len)` syscall and per-process stdin/stdout/stderr descriptors;
+- single-CPU round-robin scheduling with ring-3 timer preemption, private
+  address spaces and per-task kernel stacks;
+- a versioned native syscall ABI with process spawning, image replacement,
+  child reaping, dynamic descriptors, UID/GID, pipes and termination signals;
+- anonymous demand paging with `mmap`, `munmap`, `mprotect` and `brk`;
+- long-lived userspace PID 1 with supervised GUI and serial shell;
 - Generic GUI ABI v1: validated display info/copyout, XRGB8888 full-frame
   presentation and normalized keyboard/mouse input packets;
 - optional freestanding `/bin/generic-gui` from `plash3r/generic-gui`, launched
   in its own private CR3 as the graphical shell on normal builds;
 - interrupt-driven PS/2 keyboard and mouse event queues with wheel detection;
-- runtime-switchable framebuffer fonts: Noto Sans Mono presets plus custom PSF2 loading from VFS;
-- generated initramfs unpacked into the writable ramfs root;
-- generic VFS namespace with mount routing;
-- block-device abstraction, legacy virtio-blk PCI driver and PMM-backed DMA;
-- persistent GenericFS volume mounted at /mnt when storage is attached;
-- interactive file commands: cd/ls/cat/touch/mkdir/write/append/rm/stat/mounts;
-- centralized KERNEL system command with status/diagnostics/control/settings subcommands;
-- runtime font management under KERNEL FONT, including custom PSF2 loading;
-- freestanding Recontrol ABI integration;
+- bootloader-provided GIR1 ramdisk, VFS mount routing and independent tmpfs,
+  devfs, procfs and sysfs mounts;
+- legacy virtio-blk, bounded GPT/MBR partition views and GenericFS v1
+  mounted at /mnt when detected;
+- an emergency serial console and a diagnostic-only framebuffer console with
+  runtime font configuration and the Recontrol ABI probe;
 - hybrid ISO and disk boot smoke tests.
 
 A successful memory bring-up includes diagnostics similar to:
@@ -122,14 +113,14 @@ Attach:
 
     build/generic.iso
 
-to the VM's optical drive and start it. EFI may be enabled or disabled. The Generic framebuffer console should appear in the VM window.
+to the VM's optical drive and start it. EFI may be enabled or disabled. A GUI-enabled image uses the VM display. The text shell uses COM1.
 
 Do not use the older build/generic-uefi.iso from an earlier revision; that
 image was UEFI-only.
 
 ## Kernel settings and control
 
-The kernel console uses one primary system namespace:
+In the debug framebuffer fallback, the kernel console exposes:
 
     kernel help
     kernel status

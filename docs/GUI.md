@@ -30,8 +30,6 @@ stage is shared-memory surfaces, dirty rectangles and blocking event waits.
 
 A normal build automatically looks for `generic-gui` beside this repository or
 at `.deps/generic-gui`. It builds `generic-gui-user`, packages the ELF into
-initramfs as `/bin/generic-gui`, and the kernel launches it in a private CR3
-after the bootstrap `/bin/init` probe.
-
-If no GUI checkout is available, Generic falls back to the kernel framebuffer
-console.
+initramfs as `/bin/generic-gui`. Userspace PID 1 launches it in a private
+address space and starts the serial shell when it is absent or exits.
+A build can explicitly omit the GUI with `GENERIC_GUI=off`.
