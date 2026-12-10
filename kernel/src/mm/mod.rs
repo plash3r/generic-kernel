@@ -20,26 +20,49 @@ static NEXT_MMIO: AtomicU64 = AtomicU64::new(MMIO_START);
 static PHYSICAL_MEMORY: Mutex<Option<PhysicalMemory<PMM_REGION_CAPACITY>>> = Mutex::new(None);
 static PHYSICAL_MEMORY_OFFSET: Mutex<Option<u64>> = Mutex::new(None);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct DmaRegion {
     pub physical: u64,
     pub virtual_address: u64,
-    pub pages: u64,
+    pages: u64,
+}
+
+impl DmaRegion {
+    pub fn keep_reserved(&mut self) {
+        self.pages = 0;
+    }
+}
+
+impl Drop for DmaRegion {
+    fn drop(&mut self) {
+        if self.pages == 0 {
+            return;
+        }
+        let mut physical = PHYSICAL_MEMORY.lock();
+        physical
+            .as_mut()
+            .expect("physical memory is initialized")
+            .free_pages(self.physical, self.pages)
+            .expect("driver owns its DMA pages");
+    }
 }
 
 pub fn allocate_dma(pages: u64) -> Option<DmaRegion> {
-    if pages == 0 {
+    let bytes = usize::try_from(pages.checked_mul(PAGE_SIZE)?).ok()?;
+    if bytes == 0 || bytes > isize::MAX as usize {
         return None;
     }
     let offset = (*PHYSICAL_MEMORY_OFFSET.lock())?;
     let mut physical = PHYSICAL_MEMORY.lock();
     let pmm = physical.as_mut()?;
     let start = pmm.allocate_pages(pages, 1).ok().flatten()?;
-    let virtual_address = offset.checked_add(start)?;
-    let bytes = pages.checked_mul(PAGE_SIZE)? as usize;
+    let Some(virtual_address) = offset.checked_add(start) else {
+        pmm.free_pages(start, pages)
+            .expect("DMA allocation rollback");
+        return None;
+    };
     let ptr = VirtAddr::new(virtual_address).as_mut_ptr::<u8>();
-    // SAFETY: the allocated physical pages are uniquely owned by this DMA
-    // region and the bootloader direct-map covers them.
+    // SAFETY: the allocated pages are uniquely owned and covered by the direct map.
     unsafe { core::ptr::write_bytes(ptr, 0, bytes) };
     Some(DmaRegion {
         physical: start,

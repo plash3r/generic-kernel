@@ -34,10 +34,9 @@ pub struct VirtioBlock {
 struct State {
     io_base: u16,
     queue_size: u16,
-    queue_phys: u64,
-    queue_virt: u64,
-    request_phys: u64,
-    request_virt: u64,
+    queue: mm::DmaRegion,
+    request: mm::DmaRegion,
+    failed: bool,
     avail_idx: u16,
     last_used: u16,
 }
@@ -49,7 +48,9 @@ impl VirtioBlock {
         };
 
         let base = device.io_base;
-        write_u8(base + DEVICE_STATUS, 0);
+        if !reset(base) {
+            return Err("virtio-blk did not confirm reset");
+        }
         write_u8(base + DEVICE_STATUS, STATUS_ACKNOWLEDGE);
         write_u8(base + DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
 
@@ -74,17 +75,17 @@ impl VirtioBlock {
         let queue_bytes = used_offset + used_bytes;
         let queue_pages = (queue_bytes + 4095) / 4096;
 
-        let queue = mm::allocate_dma(queue_pages).ok_or("no DMA memory for virtqueue")?;
-        let request = mm::allocate_dma(1).ok_or("no DMA memory for virtio request")?;
-        let pfn =
-            u32::try_from(queue.physical >> 12).map_err(|_| "virtqueue above legacy PFN range")?;
-        write_u32(base + QUEUE_PFN, pfn);
-
         let capacity = read_u64_ports(base + DEVICE_CONFIG);
         if capacity == 0 {
             write_u8(base + DEVICE_STATUS, STATUS_FAILED);
             return Err("virtio-blk has zero capacity");
         }
+
+        let queue = mm::allocate_dma(queue_pages).ok_or("no DMA memory for virtqueue")?;
+        let request = mm::allocate_dma(1).ok_or("no DMA memory for virtio request")?;
+        let pfn =
+            u32::try_from(queue.physical >> 12).map_err(|_| "virtqueue above legacy PFN range")?;
+        write_u32(base + QUEUE_PFN, pfn);
 
         write_u8(
             base + DEVICE_STATUS,
@@ -105,15 +106,36 @@ impl VirtioBlock {
             state: Mutex::new(State {
                 io_base: base,
                 queue_size,
-                queue_phys: queue.physical,
-                queue_virt: queue.virtual_address,
-                request_phys: request.physical,
-                request_virt: request.virtual_address,
+                queue,
+                request,
+                failed: false,
                 avail_idx: 0,
                 last_used: 0,
             }),
         }))
     }
+}
+
+impl Drop for VirtioBlock {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        if !reset(state.io_base) {
+            // A device that still owns the queue must not DMA into freed memory.
+            state.queue.keep_reserved();
+            state.request.keep_reserved();
+        }
+    }
+}
+
+fn reset(base: u16) -> bool {
+    write_u8(base + DEVICE_STATUS, 0);
+    for _ in 0..100_000 {
+        if read_u8(base + DEVICE_STATUS) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }
 
 impl BlockDevice for VirtioBlock {
@@ -130,7 +152,7 @@ impl BlockDevice for VirtioBlock {
         // SAFETY: request DMA page remains owned by this driver for its lifetime.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (state.request_virt + REQUEST_DATA_OFFSET) as *const u8,
+                (state.request.virtual_address + REQUEST_DATA_OFFSET) as *const u8,
                 buffer.as_mut_ptr(),
                 SECTOR_SIZE,
             );
@@ -143,11 +165,14 @@ impl BlockDevice for VirtioBlock {
             return Err(BlockError::OutOfRange);
         }
         let mut state = self.state.lock();
+        if state.failed {
+            return Err(BlockError::Io);
+        }
         // SAFETY: request DMA page remains owned by this driver for its lifetime.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 buffer.as_ptr(),
-                (state.request_virt + REQUEST_DATA_OFFSET) as *mut u8,
+                (state.request.virtual_address + REQUEST_DATA_OFFSET) as *mut u8,
                 SECTOR_SIZE,
             );
         }
@@ -162,14 +187,20 @@ impl State {
         sector: u64,
         write_request: Option<()>,
     ) -> Result<(), BlockError> {
-        let header = self.request_virt as *mut u8;
+        if self.failed {
+            return Err(BlockError::Io);
+        }
+        let header = self.request.virtual_address as *mut u8;
         // SAFETY: all addresses below point into DMA pages exclusively owned by
         // this State and no request is concurrent because State is mutex-guarded.
         unsafe {
             write_u32_mem(header, request_type);
             write_u32_mem(header.add(4), 0);
             write_u64_mem(header.add(8), sector);
-            core::ptr::write_volatile((self.request_virt + REQUEST_STATUS_OFFSET) as *mut u8, 0xff);
+            core::ptr::write_volatile(
+                (self.request.virtual_address + REQUEST_STATUS_OFFSET) as *mut u8,
+                0xff,
+            );
         }
 
         let data_flags = DESC_NEXT
@@ -178,24 +209,24 @@ impl State {
             } else {
                 0
             };
-        self.write_desc(0, self.request_phys, 16, DESC_NEXT, 1);
+        self.write_desc(0, self.request.physical, 16, DESC_NEXT, 1);
         self.write_desc(
             1,
-            self.request_phys + REQUEST_DATA_OFFSET,
+            self.request.physical + REQUEST_DATA_OFFSET,
             SECTOR_SIZE as u32,
             data_flags,
             2,
         );
         self.write_desc(
             2,
-            self.request_phys + REQUEST_STATUS_OFFSET,
+            self.request.physical + REQUEST_STATUS_OFFSET,
             1,
             DESC_WRITE,
             0,
         );
 
         let desc_bytes = self.queue_size as u64 * 16;
-        let avail_ring = self.queue_virt + desc_bytes;
+        let avail_ring = self.queue.virtual_address + desc_bytes;
         let slot = self.avail_idx % self.queue_size;
         // SAFETY: ring slot lies within the allocated virtqueue.
         unsafe {
@@ -211,7 +242,7 @@ impl State {
         write_u16(self.io_base + QUEUE_NOTIFY, 0);
 
         let used_offset = align_up(desc_bytes + 6 + self.queue_size as u64 * 2, 4096);
-        let used_idx_ptr = (self.queue_virt + used_offset + 2) as *const u16;
+        let used_idx_ptr = (self.queue.virtual_address + used_offset + 2) as *const u16;
         let mut completed = false;
         for _ in 0..20_000_000 {
             compiler_fence(Ordering::SeqCst);
@@ -225,6 +256,9 @@ impl State {
             core::hint::spin_loop();
         }
         if !completed {
+            self.failed = true;
+            let status = read_u8(self.io_base + DEVICE_STATUS);
+            write_u8(self.io_base + DEVICE_STATUS, status | STATUS_FAILED);
             return Err(BlockError::Io);
         }
 
@@ -232,7 +266,9 @@ impl State {
         compiler_fence(Ordering::SeqCst);
         // SAFETY: the status byte is written by the device after request completion.
         let status = unsafe {
-            core::ptr::read_volatile((self.request_virt + REQUEST_STATUS_OFFSET) as *const u8)
+            core::ptr::read_volatile(
+                (self.request.virtual_address + REQUEST_STATUS_OFFSET) as *const u8,
+            )
         };
         if status == 0 {
             Ok(())
@@ -242,7 +278,7 @@ impl State {
     }
 
     fn write_desc(&self, index: u16, address: u64, len: u32, flags: u16, next: u16) {
-        let ptr = (self.queue_virt + index as u64 * 16) as *mut u8;
+        let ptr = (self.queue.virtual_address + index as u64 * 16) as *mut u8;
         // SAFETY: index 0..2 is valid because probe rejects queue sizes below 3.
         unsafe {
             write_u64_mem(ptr, address);
