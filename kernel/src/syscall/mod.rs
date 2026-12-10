@@ -8,12 +8,14 @@ pub enum Outcome {
     Exit(u64),
     Pause,
     ReplaceImage,
+    Fork,
 }
 
 pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
     match number {
         SYS_EXIT => Outcome::Exit(arg0),
         SYS_PAUSE => Outcome::Pause,
+        SYS_FORK => Outcome::Fork,
         SYS_EXEC => match user_path(arg0, arg1).and_then(crate::process::queue_exec) {
             Ok(()) => Outcome::ReplaceImage,
             Err(error) => Outcome::Return(error),

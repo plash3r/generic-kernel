@@ -18,8 +18,8 @@
    after exit. Remaining: native user threads, SMP and extended CPU state.
 5. Userspace — PID 1 supervises and reaps services, including the serial shell
    and optional Generic GUI. The native ABI has image replacement, dynamic
-   descriptors, UID/GID, pipes, termination signals and anonymous VMA memory.
-   Remaining: fork/COW, complete signal handling, shared and file-backed VM,
+   descriptors, UID/GID, pipes, termination signals, anonymous VMA memory and fork/COW.
+   Remaining: complete signal handling, shared and file-backed VM,
    blocking IPC and Linux ELF/ABI integration.
 6. Recontrol userspace runtime: no_std Generic runtime, stable syscall ABI,
    process exit, byte/string output, allocation and panic path.

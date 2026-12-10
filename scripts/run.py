@@ -318,6 +318,8 @@ if b"GENERIC UAPI: demand paging and VMA permissions verified" not in output:
     sys.exit(f"virtual memory smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: pipe and termination signal verified" not in output:
     sys.exit(f"pipe and process signal smoke FAILED; see build/{log_name}")
+if b"GENERIC UAPI: fork and copy-on-write verified" not in output:
+    sys.exit(f"fork and copy-on-write smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:

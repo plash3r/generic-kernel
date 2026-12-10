@@ -30,9 +30,15 @@ failure fallback.
 The native anonymous VM calls are `mmap(hint, length, prot)`,
 `munmap(address, length)`, `mprotect(address, length, prot)` and
 `brk(address)`. Anonymous ranges are populated with zeroed pages on demand.
-Unmapping returns their data frames to the physical allocator. W^X is enforced
-for both loaded ELF segments and anonymous ranges. File-backed memory,
-Copy-on-Write and shared mappings remain future work.
+Unmapping releases their frame references. W^X is enforced
+for both loaded ELF segments and anonymous ranges. File-backed memory and shared mappings remain future work.
+
+Native `fork()` resumes the child immediately after the system call with
+return value zero. The parent receives the child's PID. The child inherits
+credentials, descriptor references, the saved register state, VM ranges and
+the program break. Writable resident pages use Copy-on-Write, including
+writes performed by kernel copyout. The child can be collected with
+`wait` and can replace its image with native `exec`.
 
 File descriptors are dynamic and inherited by spawned children. Duplicates
 share an offset. An inode in use through a descriptor currently rejects
@@ -40,5 +46,5 @@ unlink. Anonymous pipes share data across inherited descriptors and report
 `EAGAIN` for operations that would block. `SIGKILL` and default termination
 for `SIGTERM` are delivered at safe scheduling boundaries. UID/GID changes
 from root are supported, and device controls and filesystem mutation are
-restricted. Per-inode access modes, signal handlers and masks, fork, native
+restricted. Per-inode access modes, signal handlers and masks, native
 threads, a Linux stack/ELF personality and extended CPU state remain future work.

@@ -26,6 +26,10 @@ impl Protection {
         Ok(Self(bits as u8))
     }
 
+    pub fn without_write(self) -> Self {
+        Self(self.0 & !Self::WRITE)
+    }
+
     pub fn allows(self, access: Access) -> bool {
         let bit = match access {
             Access::Read => Self::READ,
@@ -67,6 +71,18 @@ impl Map {
             regions: Vec::new(),
             program_break: HEAP_BASE,
         }
+    }
+
+    pub fn try_clone(&self) -> Result<Self, VmError> {
+        let mut regions = Vec::new();
+        regions
+            .try_reserve_exact(self.regions.len())
+            .map_err(|_| VmError::NoSpace)?;
+        regions.extend(self.regions.iter().cloned());
+        Ok(Self {
+            regions,
+            program_break: self.program_break,
+        })
     }
 
     pub fn protection(&self, address: u64) -> Option<Protection> {
@@ -267,6 +283,22 @@ mod tests {
         );
         assert_eq!(map.protection(base), Some(Protection::READ_WRITE));
         assert_eq!(map.map(0, PAGE_SIZE, read).unwrap(), base + PAGE_SIZE);
+    }
+
+    #[test]
+    fn forked_metadata_keeps_independent_ranges_and_break() {
+        let mut parent = Map::new();
+        let base = parent.map(0, PAGE_SIZE, Protection::READ_WRITE).unwrap();
+        parent.set_break(HEAP_BASE + PAGE_SIZE).unwrap();
+
+        let mut child = parent.try_clone().unwrap();
+        child.unmap(base, PAGE_SIZE).unwrap();
+        child.set_break(HEAP_BASE).unwrap();
+
+        assert_eq!(parent.protection(base), Some(Protection::READ_WRITE));
+        assert_eq!(parent.set_break(0).unwrap().0, HEAP_BASE + PAGE_SIZE);
+        assert_eq!(child.protection(base), None);
+        assert_eq!(child.set_break(0).unwrap().0, HEAP_BASE);
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use crate::arch::user::{Execution, Exit};
+use crate::arch::user::{Execution, Exit, UserContext};
 use crate::security::Credentials;
-use alloc::{string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use generic_uapi::*;
 use kernel_core::vfs::{OpenNode, VfsError};
@@ -52,6 +52,7 @@ struct Process {
     exit: Option<Exit>,
     pending_signal: Option<u8>,
     pending_image: Option<Program>,
+    saved_context: Option<Box<UserContext>>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +157,7 @@ fn run_process(pid: u64) {
             break Exit::Signal(signal);
         }
 
-        let (entry, stack_top, process_space, is_gui) = {
+        let (entry, stack_top, process_space, is_gui, saved_context) = {
             let mut processes = PROCESSES.lock();
             let process = processes
                 .iter_mut()
@@ -171,7 +172,8 @@ fn run_process(pid: u64) {
                     .as_ref()
                     .expect("process owns its address space")
                     .handle(),
-                process.name == "/bin/generic-gui",
+                process.name == "/bin/generic-gui" && process.saved_context.is_none(),
+                process.saved_context.take(),
             )
         };
         if is_gui {
@@ -184,7 +186,7 @@ fn run_process(pid: u64) {
             );
         }
 
-        match run_user(pid, entry, stack_top, kernel_space(), process_space) {
+        match run_user(pid, entry, stack_top, process_space, saved_context) {
             Execution::Exited(exit) => break exit,
             Execution::ReplaceImage => {
                 let mut processes = PROCESSES.lock();
@@ -211,6 +213,7 @@ fn run_process(pid: u64) {
         .find(|process| process.pid == pid)
         .expect("userspace process disappeared after exit");
     process.address_space.take();
+    process.saved_context.take();
     process.state = ProcessState::Exited;
     process.exit = Some(exit);
     process.fds = Vec::new();
@@ -223,6 +226,10 @@ fn run_process(pid: u64) {
 
 fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), &'static str> {
     let pid = create_process(parent, path, stack_pages)?;
+    schedule_process(pid).map_err(|_| "failed to schedule process")
+}
+
+fn schedule_process(pid: u64) -> Result<(u64, u64), u64> {
     if let Some(task) = crate::sched::spawn_process(run_process, pid) {
         return Ok((pid, task));
     }
@@ -233,12 +240,61 @@ fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64)
         .position(|process| process.pid == pid)
         .unwrap();
     processes.swap_remove(index);
-    Err("failed to schedule process")
+    Err(EAGAIN)
 }
 
 pub fn spawn_child(path: &str) -> Result<u64, &'static str> {
     let parent = current_pid()?;
     spawn_program(parent, path, 16).map(|(pid, _)| pid)
+}
+
+pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
+    let parent_pid = current_pid().map_err(|_| EPERM)?;
+    let pid = {
+        let mut processes = PROCESSES.lock();
+        if processes.len() >= MAX_PROCESSES {
+            return Err(EAGAIN);
+        }
+        processes.try_reserve(1).map_err(|_| ENOMEM)?;
+        let parent = processes
+            .iter_mut()
+            .find(|process| process.pid == parent_pid)
+            .ok_or(EPERM)?;
+        let mut name = String::new();
+        name.try_reserve_exact(parent.name.len())
+            .map_err(|_| ENOMEM)?;
+        name.push_str(&parent.name);
+        let fds = inherit_fds(&parent.fds).map_err(|_| ENOMEM)?;
+        let mut saved_context = Box::try_new(context.clone()).map_err(|_| ENOMEM)?;
+        saved_context.set_return_value(0);
+
+        let pid = next_pid().ok_or(EAGAIN)?;
+        let space = parent
+            .address_space
+            .as_mut()
+            .ok_or(EPERM)?
+            .fork()
+            .map_err(|_| ENOMEM)?;
+        let child = Process {
+            pid,
+            parent: parent_pid,
+            name,
+            state: ProcessState::Ready,
+            entry: parent.entry,
+            cr3: space.handle().root,
+            address_space: Some(space),
+            stack_top: parent.stack_top,
+            fds,
+            credentials: parent.credentials,
+            exit: None,
+            pending_signal: None,
+            pending_image: None,
+            saved_context: Some(saved_context),
+        };
+        processes.push(child);
+        pid
+    };
+    schedule_process(pid).map(|(pid, _)| pid)
 }
 
 pub fn current_pid() -> Result<u64, &'static str> {
@@ -339,7 +395,9 @@ pub use preemption_smoke::run as preemption_smoke_test;
 
 #[cfg(feature = "smoke")]
 pub fn uapi_smoke_test() {
+    let free_before = crate::mm::stats().physical_free;
     assert_eq!(run_program("/bin/uapi-probe", 16), Ok(Exit::Status(0)));
+    assert_eq!(crate::mm::stats().physical_free, free_before);
 }
 
 #[cfg(feature = "smoke")]
@@ -391,25 +449,18 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
     processes
         .try_reserve(1)
         .map_err(|_| "process table allocation failed")?;
-    let mut fds = vec![
-        Some(FdKind::Stdin),
-        Some(FdKind::Stdout),
-        Some(FdKind::Stderr),
-    ];
-    let credentials = if let Some(parent) = processes.iter().find(|process| process.pid == parent) {
-        fds.clear();
-        fds.try_reserve_exact(parent.fds.len())
-            .map_err(|_| "FD allocation failed")?;
-        fds.extend(parent.fds.iter().cloned());
-        parent.credentials
-    } else {
-        Credentials::default()
+    let (fds, credentials) = match processes.iter().find(|process| process.pid == parent) {
+        Some(parent) => (inherit_fds(&parent.fds)?, parent.credentials),
+        None => (
+            vec![
+                Some(FdKind::Stdin),
+                Some(FdKind::Stdout),
+                Some(FdKind::Stderr),
+            ],
+            Credentials::default(),
+        ),
     };
-    let pid = NEXT_PID
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pid| {
-            (pid < i64::MAX as u64).then_some(pid + 1)
-        })
-        .map_err(|_| "PID space exhausted")?;
+    let pid = next_pid().ok_or("PID space exhausted")?;
     processes.push(Process {
         pid,
         parent,
@@ -424,24 +475,42 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         exit: None,
         pending_signal: None,
         pending_image: None,
+        saved_context: None,
     });
     Ok(pid)
+}
+
+fn inherit_fds(source: &[Option<FdKind>]) -> Result<Vec<Option<FdKind>>, &'static str> {
+    let mut fds = Vec::new();
+    fds.try_reserve_exact(source.len())
+        .map_err(|_| "FD allocation failed")?;
+    fds.extend(source.iter().cloned());
+    Ok(fds)
+}
+
+fn next_pid() -> Option<u64> {
+    NEXT_PID
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pid| {
+            (pid < i64::MAX as u64).then_some(pid + 1)
+        })
+        .ok()
 }
 
 fn run_user(
     pid: u64,
     entry: u64,
     stack_top: u64,
-    kernel: crate::mm::AddressSpace,
     user: crate::mm::AddressSpace,
+    saved_context: Option<Box<UserContext>>,
 ) -> Execution {
     fn activate(pid: u64, space: crate::mm::AddressSpace) {
         crate::mm::activate_address_space(space).expect("process CR3 is valid");
         CURRENT_PID.store(pid, Ordering::SeqCst);
     }
 
+    let kernel = kernel_space();
     activate(pid, user);
-    let exit = crate::arch::user::enter(entry, stack_top, |requested| {
+    let exit = crate::arch::user::enter(entry, stack_top, saved_context, |requested| {
         activate(0, kernel);
         if requested {
             crate::sched::sleep_ticks(1);
@@ -741,6 +810,10 @@ pub fn change_ids(uid: u64, gid: u64) -> Result<u64, u64> {
         process.credentials.change_ids(uid, gid)?;
         Ok(0)
     })
+}
+
+pub fn resolve_copy_on_write(address: u64) -> bool {
+    with_vm(|space| space.resolve_copy_on_write(address)).is_ok()
 }
 
 pub fn resolve_demand_page(address: u64, access: Access) -> bool {

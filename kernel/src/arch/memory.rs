@@ -336,12 +336,73 @@ pub fn unmap_process_page(offset: u64, address_space: AddressSpace, address: u64
     frame.start_address().as_u64()
 }
 
+pub fn copy_and_replace_process_page<const N: usize>(
+    offset: u64,
+    pmm: &mut PhysicalMemory<N>,
+    address_space: AddressSpace,
+    address: u64,
+    original: u64,
+    protection: kernel_core::vm::Protection,
+) -> Result<u64, &'static str> {
+    let source = offset
+        .checked_add(original)
+        .ok_or("user direct-map overflow")?;
+    let mut allocator = PmmFrameAllocator::new(pmm);
+    let physical = allocator
+        .allocate_physical()
+        .ok_or("out of memory for copy-on-write")?;
+    let Some(destination) = offset.checked_add(physical) else {
+        allocator
+            .pmm
+            .free_pages(physical, 1)
+            .expect("unmapped frame belongs to PMM");
+        return Err("user direct-map overflow");
+    };
+    // SAFETY: VM holds the shared original frame alive and the fresh frame is disjoint.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            VirtAddr::new(source).as_ptr::<u8>(),
+            VirtAddr::new(destination).as_mut_ptr::<u8>(),
+            PAGE_SIZE as usize,
+        );
+    }
+
+    // SAFETY: the private root and virtual address refer to a VM-tracked mapping.
+    let mut mapper =
+        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset)) }
+            .expect("process page table must be valid");
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+    let (old, flush) = mapper
+        .unmap(page)
+        .expect("copy-on-write page must be mapped");
+    assert_eq!(old.start_address().as_u64(), original);
+    flush.ignore();
+    let frame = PhysFrame::containing_address(PhysAddr::new(physical));
+    // SAFETY: a new frame replaces the old leaf in the existing private page tables.
+    // Unmapping the leaf leaves the intermediate tables in place.
+    unsafe { mapper.map_to(page, frame, process_page_flags(protection), &mut allocator) }
+        .expect("existing process page tables accept the replacement")
+        .flush();
+    Ok(physical)
+}
+
 pub fn protect_process_page(
     offset: u64,
     address_space: AddressSpace,
     address: u64,
     protection: kernel_core::vm::Protection,
 ) {
+    // SAFETY: VM only updates its own mapped anonymous pages, with W^X checked.
+    let mut mapper =
+        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset)) }
+            .expect("process page table must be valid");
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+    unsafe { mapper.update_flags(page, process_page_flags(protection)) }
+        .expect("tracked user page must be mapped")
+        .flush();
+}
+
+fn process_page_flags(protection: kernel_core::vm::Protection) -> PageTableFlags {
     use kernel_core::vm::Access;
 
     let mut flags = PageTableFlags::PRESENT;
@@ -355,14 +416,7 @@ pub fn protect_process_page(
         flags |= PageTableFlags::NO_EXECUTE;
     }
 
-    // SAFETY: VM only updates its own mapped anonymous pages, with W^X checked.
-    let mut mapper =
-        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset)) }
-            .expect("process page table must be valid");
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
-    unsafe { mapper.update_flags(page, flags) }
-        .expect("tracked user page must be mapped")
-        .flush();
+    flags
 }
 
 pub fn user_range_accessible(

@@ -24,15 +24,15 @@ single-CPU QEMU on x86_64. The x128 reference image remains independently tested
 - The smoke userspace program exercises shared FD offsets, UID/GID privilege
   drop, pipes and termination delivery, anonymous demand paging, VM rights
   and virtual filesystem reads. Separate probes exercise fault isolation,
-  resource reclamation and preemption of a user workload that never yields.
+  resource reclamation, native fork with Copy-on-Write and preemption of a
+  user workload that never yields.
 - Blank and foreign writable images are compared by SHA-256 before and after
   normal boot. Recontrol IR regeneration agrees with the checked-in IR, and
   the x128 reference smoke passes.
 
 ## Remaining work
 
-Implement user threads and `fork`, Copy-on-Write, file-backed and shared
-mappings, general signal handlers and masks, blocking IPC and named endpoints.
+Implement user threads, file-backed and shared mappings, general signal handlers and masks, blocking IPC and named endpoints.
 Extend per-inode permission checks and descriptor unlink semantics. Implement
 ext2, FAT32 and ext4 read/write and JBD2 replay. Design and test GenericFS v2
 and its offline migration. The existing native UAPI still needs a separate

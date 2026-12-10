@@ -2,6 +2,7 @@
 #![no_main]
 #![feature(abi_x86_interrupt)]
 #![feature(alloc_error_handler)]
+#![feature(allocator_api)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;

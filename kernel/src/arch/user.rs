@@ -7,6 +7,8 @@ use x86_64::VirtAddr;
 const EXIT_SENTINEL: i64 = -1;
 const PAUSE_SENTINEL: i64 = -8;
 const EXEC_SENTINEL: i64 = -19;
+const FORK_SENTINEL: i64 = -20;
+const RAX_SLOT: usize = 14;
 
 static LAST_CPL: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +44,7 @@ pub enum Execution {
     ReplaceImage,
 }
 
+#[derive(Clone)]
 #[repr(C)]
 struct TrapFrame {
     registers: [u64; 15],
@@ -52,10 +55,17 @@ struct TrapFrame {
     ss: u64,
 }
 
+#[derive(Clone)]
 #[repr(C, align(16))]
-struct UserContext {
+pub struct UserContext {
     frame: TrapFrame,
     fx_state: [u8; 512],
+}
+
+impl UserContext {
+    pub fn set_return_value(&mut self, value: u64) {
+        self.frame.registers[RAX_SLOT] = value;
+    }
 }
 
 #[no_mangle]
@@ -123,7 +133,7 @@ generic_int80_entry:
     cld
     PUSH_USER_REGISTERS
 
-    mov rdi, [rsp + 112]
+    mov rdi, [rsp + {rax_offset}]
     mov rsi, [rsp + 72]
     mov rdx, [rsp + 64]
     mov rcx, [rsp + 88]
@@ -136,8 +146,10 @@ generic_int80_entry:
     je .Lgeneric_user_pause
     cmp rax, {exec_sentinel}
     je .Lgeneric_user_exec
+    cmp rax, {fork_sentinel}
+    je .Lgeneric_user_fork
 
-    mov [rsp + 112], rax
+    mov [rsp + {rax_offset}], rax
 
 .Lgeneric_restore_user_registers:
     pop r15
@@ -162,8 +174,12 @@ generic_int80_entry:
     xor eax, eax
     jmp .Lgeneric_return_to_kernel
 
+.Lgeneric_user_fork:
+    mov byte ptr [rip + GENERIC_USER_EVENT], 4
+    jmp .Lgeneric_save_context
+
 .Lgeneric_user_pause:
-    mov qword ptr [rsp + 112], 0
+    mov qword ptr [rsp + {rax_offset}], 0
     mov byte ptr [rip + GENERIC_USER_EVENT], 2
 .Lgeneric_save_context:
     mov rdi, [rip + GENERIC_USER_CONTEXT]
@@ -197,6 +213,8 @@ generic_abort_user:
     exit_sentinel = const EXIT_SENTINEL,
     pause_sentinel = const PAUSE_SENTINEL,
     exec_sentinel = const EXEC_SENTINEL,
+    fork_sentinel = const FORK_SENTINEL,
+    rax_offset = const RAX_SLOT * core::mem::size_of::<u64>(),
     fx_offset = const core::mem::offset_of!(UserContext, fx_state),
     frame_words = const core::mem::size_of::<TrapFrame>() / 8,
 );
@@ -249,22 +267,29 @@ pub fn diagnostics() -> Diagnostics {
 pub fn enter(
     user_rip: u64,
     user_rsp: u64,
+    saved_context: Option<alloc::boxed::Box<UserContext>>,
     mut on_suspend: impl FnMut(bool) -> Option<u8>,
 ) -> Execution {
-    let (cs, ss) = crate::arch::interrupts::user_selectors();
-    let mut context = UserContext {
-        frame: TrapFrame {
-            registers: [0; 15],
-            rip: user_rip,
-            cs: cs.into(),
-            rflags: 0x202,
-            rsp: user_rsp,
-            ss: ss.into(),
-        },
-        fx_state: [0; 512],
+    let mut context = match saved_context {
+        Some(saved) => *saved,
+        None => {
+            let (cs, ss) = crate::arch::interrupts::user_selectors();
+            let mut context = UserContext {
+                frame: TrapFrame {
+                    registers: [0; 15],
+                    rip: user_rip,
+                    cs: cs.into(),
+                    rflags: 0x202,
+                    rsp: user_rsp,
+                    ss: ss.into(),
+                },
+                fx_state: [0; 512],
+            };
+            context.fx_state[..2].copy_from_slice(&0x037f_u16.to_le_bytes()); // x87 control word
+            context.fx_state[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes()); // MXCSR
+            context
+        }
     };
-    context.fx_state[..2].copy_from_slice(&0x037f_u16.to_le_bytes()); // x87 control word
-    context.fx_state[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes()); // MXCSR
 
     let status = loop {
         let event = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -291,6 +316,11 @@ pub fn enter(
         }
         if kind == 3 {
             return Execution::ReplaceImage;
+        }
+        if kind == 4 {
+            let result = crate::process::fork_current(&context).unwrap_or_else(|error| error);
+            context.set_return_value(result);
+            continue;
         }
         if let Some(signal) = on_suspend(kind == 2) {
             let exit = Exit::Signal(signal);
@@ -338,5 +368,6 @@ extern "C" fn generic_syscall_dispatch(
         }
         Outcome::Pause => PAUSE_SENTINEL as u64,
         Outcome::ReplaceImage => EXEC_SENTINEL as u64,
+        Outcome::Fork => FORK_SENTINEL as u64,
     }
 }

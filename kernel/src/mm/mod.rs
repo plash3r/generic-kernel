@@ -2,7 +2,7 @@ pub mod heap;
 
 pub use crate::arch::memory::AddressSpace;
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use bootloader_api::{info::MemoryRegionKind, BootInfo};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::{PhysicalMemory, Region, PAGE_SIZE};
@@ -186,9 +186,44 @@ pub fn runtime_diagnostics() -> Option<crate::arch::memory::RuntimeMemoryDiagnos
 
 use kernel_core::vm::{Access, Map, Protection, VmError};
 
+struct UserFrame(Option<u64>);
+
+impl UserFrame {
+    fn address(&self) -> u64 {
+        self.0.expect("tracked user page has a physical frame")
+    }
+}
+
+impl Drop for UserFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0 {
+            PHYSICAL_MEMORY
+                .lock()
+                .as_mut()
+                .expect("PMM is initialized")
+                .free_pages(frame, 1)
+                .expect("last owner holds this frame");
+        }
+    }
+}
+
+#[derive(Clone)]
 struct MappedPage {
     address: u64,
-    frame: u64,
+    frame: Arc<UserFrame>,
+    protection: Protection,
+    copy_on_write: bool,
+}
+
+impl MappedPage {
+    fn apply_protection(&self, offset: u64, root: AddressSpace) {
+        let protection = if self.copy_on_write {
+            self.protection.without_write()
+        } else {
+            self.protection
+        };
+        crate::arch::memory::protect_process_page(offset, root, self.address, protection);
+    }
 }
 
 pub struct UserAddressSpace {
@@ -232,24 +267,102 @@ impl UserAddressSpace {
         self.pages
             .try_reserve(1)
             .map_err(|_| "user frame tracking allocation failed")?;
-        let offset =
-            (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
-        let mut physical = PHYSICAL_MEMORY.lock();
-        let pmm = physical
-            .as_mut()
-            .ok_or("physical memory manager is not initialized")?;
-        let frame = crate::arch::memory::map_user_page(
-            offset,
-            pmm,
-            self.handle(),
+        let bits = 1 | (u64::from(writable) << 1) | (u64::from(executable) << 2);
+        let protection = Protection::from_bits(bits).map_err(|_| "invalid user page protection")?;
+        let mut frame =
+            Arc::try_new(UserFrame(None)).map_err(|_| "user frame allocation failed")?;
+        let offset = physical_memory_offset().ok_or("physical memory is not initialized")?;
+        let physical = {
+            let mut memory = PHYSICAL_MEMORY.lock();
+            let pmm = memory
+                .as_mut()
+                .ok_or("physical memory manager is not initialized")?;
+            crate::arch::memory::map_user_page(
+                offset,
+                pmm,
+                self.handle(),
+                address,
+                writable,
+                executable,
+                initial,
+            )?
+        };
+        Arc::get_mut(&mut frame).expect("new frame is unique").0 = Some(physical);
+        self.pages.push(MappedPage {
             address,
-            writable,
-            executable,
-            initial,
-        )?;
-        self.pages.push(MappedPage { address, frame });
+            frame,
+            protection,
+            copy_on_write: false,
+        });
         Ok(())
     }
+
+    pub fn fork(&mut self) -> Result<Self, VmError> {
+        let vm = self.vm.try_clone()?;
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(self.pages.len())
+            .map_err(|_| VmError::NoSpace)?;
+        let offset = physical_memory_offset().expect("PMM is initialized");
+        let parent_root = self.handle();
+        let root = {
+            let mut memory = PHYSICAL_MEMORY.lock();
+            let pmm = memory.as_mut().expect("PMM is initialized");
+            crate::arch::memory::create_user_address_space(offset, pmm, parent_root)
+                .map_err(|_| VmError::NoSpace)?
+        };
+        let child_root = AddressSpace {
+            root: root.physical,
+        };
+        for page in &mut self.pages {
+            if page.protection.allows(Access::Write) {
+                page.copy_on_write = true;
+                page.apply_protection(offset, parent_root);
+                page.apply_protection(offset, child_root);
+            }
+            pages.push(page.clone());
+        }
+        Ok(Self { root, pages, vm })
+    }
+
+    pub fn resolve_copy_on_write(&mut self, address: u64) -> Result<(), VmError> {
+        let base = address & !(PAGE_SIZE - 1);
+        let root = self.handle();
+        let page = self
+            .pages
+            .iter_mut()
+            .find(|page| page.address == base)
+            .ok_or(VmError::Unmapped)?;
+        if !page.copy_on_write {
+            return Err(VmError::Invalid);
+        }
+
+        let offset = physical_memory_offset().expect("PMM is initialized");
+        if Arc::strong_count(&page.frame) > 1 {
+            let mut frame = Arc::try_new(UserFrame(None)).map_err(|_| VmError::NoSpace)?;
+            let physical = {
+                let mut memory = PHYSICAL_MEMORY.lock();
+                let pmm = memory.as_mut().expect("PMM is initialized");
+                crate::arch::memory::copy_and_replace_process_page(
+                    offset,
+                    pmm,
+                    root,
+                    base,
+                    page.frame.address(),
+                    page.protection,
+                )
+                .map_err(|_| VmError::NoSpace)?
+            };
+            Arc::get_mut(&mut frame).expect("new frame is unique").0 = Some(physical);
+            page.frame = frame;
+            page.copy_on_write = false;
+        } else {
+            page.copy_on_write = false;
+            page.apply_protection(offset, root);
+        }
+        Ok(())
+    }
+
     pub fn mmap(&mut self, hint: u64, length: u64, bits: u64) -> Result<u64, VmError> {
         self.vm.map(hint, length, Protection::from_bits(bits)?)
     }
@@ -263,18 +376,17 @@ impl UserAddressSpace {
     pub fn mprotect(&mut self, address: u64, length: u64, bits: u64) -> Result<u64, VmError> {
         let protection = Protection::from_bits(bits)?;
         let range = self.vm.protect(address, length, protection)?;
-        let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).expect("physical memory is initialized");
+        let offset = physical_memory_offset().expect("PMM is initialized");
+        let root = self.handle();
         for page in self
             .pages
-            .iter()
+            .iter_mut()
             .filter(|page| range.contains(&page.address))
         {
-            crate::arch::memory::protect_process_page(
-                offset,
-                self.handle(),
-                page.address,
-                protection,
-            );
+            page.protection = protection;
+            page.copy_on_write =
+                protection.allows(Access::Write) && Arc::strong_count(&page.frame) > 1;
+            page.apply_protection(offset, root);
         }
         Ok(0)
     }
@@ -307,18 +419,18 @@ impl UserAddressSpace {
         if released.is_empty() {
             return;
         }
-        let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).expect("physical memory is initialized");
-        let mut physical = PHYSICAL_MEMORY.lock();
-        let pmm = physical.as_mut().expect("physical memory is initialized");
+        let offset = physical_memory_offset().expect("PMM is initialized");
         let root = self.handle();
         self.pages.retain(|page| {
             if !released.contains(&page.address) {
                 return true;
             }
             let frame = crate::arch::memory::unmap_process_page(offset, root, page.address);
-            assert_eq!(frame, page.frame, "mapping must refer to the tracked frame");
-            pmm.free_pages(frame, 1)
-                .expect("process owns the unmapped frame");
+            assert_eq!(
+                frame,
+                page.frame.address(),
+                "mapping points at its tracked frame"
+            );
             false
         });
     }
@@ -330,10 +442,6 @@ impl Drop for UserAddressSpace {
         let mut physical = PHYSICAL_MEMORY.lock();
         let pmm = physical.as_mut().expect("physical memory is initialized");
         crate::arch::memory::destroy_user_address_space(offset, pmm, self.root);
-        for page in &self.pages {
-            pmm.free_pages(page.frame, 1)
-                .expect("process owned every user frame");
-        }
     }
 }
 
@@ -374,6 +482,7 @@ pub fn validate_user_range(
     };
     for page in (address & !(PAGE_SIZE - 1)..=last).step_by(PAGE_SIZE as usize) {
         if !crate::arch::memory::user_range_accessible(offset, page, 1, writable)
+            && !(writable && crate::process::resolve_copy_on_write(page))
             && !crate::process::resolve_demand_page(page, access)
         {
             break;

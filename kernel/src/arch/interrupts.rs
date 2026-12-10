@@ -171,9 +171,7 @@ extern "x86-interrupt" fn general_protection(frame: InterruptStackFrame, code: u
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     use kernel_core::vm::Access;
     if frame.code_segment.rpl() == PrivilegeLevel::Ring3
-        && !code.intersects(
-            PageFaultErrorCode::PROTECTION_VIOLATION | PageFaultErrorCode::MALFORMED_TABLE,
-        )
+        && !code.contains(PageFaultErrorCode::MALFORMED_TABLE)
     {
         let access = if code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
             Access::Execute
@@ -183,7 +181,12 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
             Access::Read
         };
         if let Ok(address) = x86_64::registers::control::Cr2::read() {
-            if crate::process::resolve_demand_page(address.as_u64(), access) {
+            let handled = if code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) {
+                access == Access::Write && crate::process::resolve_copy_on_write(address.as_u64())
+            } else {
+                crate::process::resolve_demand_page(address.as_u64(), access)
+            };
+            if handled {
                 return;
             }
         }
