@@ -48,6 +48,22 @@ pub const SYS_GET_FS_BASE: u64 = 41;
 pub const SYS_FUTEX_WAIT: u64 = 42;
 pub const SYS_FUTEX_WAKE: u64 = 43;
 
+pub const SYS_STAT_PERMISSIONS: u64 = 44;
+pub const SYS_CHMOD: u64 = 45;
+pub const SYS_CHOWN: u64 = 46;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FilePermissions {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+pub const fn pack_owner(uid: u32, gid: u32) -> u64 {
+    (uid as u64) | ((gid as u64) << 32)
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct ThreadStart {

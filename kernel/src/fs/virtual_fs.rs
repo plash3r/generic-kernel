@@ -1,5 +1,5 @@
 use alloc::{format, string::ToString, vec::Vec};
-use kernel_core::vfs::{DirEntry, FileSystem, Inode, Metadata, NodeKind, VfsError};
+use kernel_core::vfs::{DirEntry, FileSystem, Inode, Metadata, NodeKind, Permissions, VfsError};
 
 use crate::{arch, mm, process};
 
@@ -100,7 +100,18 @@ impl FileSystem for VirtualFs {
                 self.emit(inode).ok_or(VfsError::NotFound)?.len() as u64,
             ),
         };
-        Ok(Metadata { inode, kind, len })
+        let mode = match kind {
+            NodeKind::Directory => 0o755,
+            NodeKind::File if matches!(self, Self::Dev) && inode != 4 => 0o666,
+            NodeKind::File if matches!(self, Self::Dev) => 0o644,
+            NodeKind::File => 0o444,
+        };
+        Ok(Metadata {
+            inode,
+            kind,
+            len,
+            permissions: Permissions::root(mode),
+        })
     }
 
     fn lookup(&self, parent: Inode, name: &str) -> Result<Inode, VfsError> {
@@ -150,11 +161,13 @@ impl FileSystem for VirtualFs {
         Ok(output)
     }
 
-    fn create_file(&mut self, _: Inode, _: &str) -> Result<Inode, VfsError> {
-        Err(VfsError::ReadOnly)
-    }
-
-    fn create_dir(&mut self, _: Inode, _: &str) -> Result<Inode, VfsError> {
+    fn create(
+        &mut self,
+        _: Inode,
+        _: &str,
+        _: NodeKind,
+        _: Permissions,
+    ) -> Result<Inode, VfsError> {
         Err(VfsError::ReadOnly)
     }
 

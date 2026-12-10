@@ -53,7 +53,12 @@ pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
         match kind {
             1 => {
                 let data = take(&mut remaining, data_len)?;
-                vfs.create_file(&path)?;
+                let mode = if name.starts_with("bin/") {
+                    0o755
+                } else {
+                    0o644
+                };
+                vfs.create_file_with_mode(&path, mode)?;
                 if vfs.write(&path, 0, data)? != data.len() {
                     return Err(VfsError::Io);
                 }

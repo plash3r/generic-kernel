@@ -5,7 +5,8 @@ use kernel_core::{
     initramfs::{boot_options, create_system_directories, unpack, SYSTEM_DIRECTORIES},
     partition::{discover, PartitionDevice},
     vfs::{
-        normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, RamFs, Vfs, VfsError,
+        normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, Owner, Permissions,
+        RamFs, Vfs, VfsError,
     },
 };
 use spin::Mutex;
@@ -109,7 +110,7 @@ fn open_disk_root(device: Box<dyn BlockDevice>, number: u32) -> Result<Vfs, VfsE
         }
     }
     for path in ["/bin/init", "/bin/sh"] {
-        let bytes = executable_bytes(&vfs, path)?;
+        let bytes = executable_bytes(&vfs, path, Owner::default())?;
         crate::process::validate_executable(&bytes).map_err(|_| VfsError::CorruptFilesystem)?;
     }
     crate::log!(
@@ -175,19 +176,65 @@ fn mount_volume(vfs: &mut Vfs, path: &str, device: Box<dyn BlockDevice>) -> Resu
     Ok(())
 }
 
-pub fn open(path: &str, create: bool, truncate: bool) -> Result<OpenNode, VfsError> {
+pub fn open(
+    path: &str,
+    actor: Owner,
+    access: u16,
+    create: bool,
+    truncate: bool,
+) -> Result<OpenNode, VfsError> {
     with_vfs(|vfs| {
-        let node = match vfs.open_node(path) {
+        let node = match vfs.open_as(path, actor, access) {
             Err(VfsError::NotFound) if create => {
-                vfs.create_file(path)?;
-                vfs.open_node(path)?
+                vfs.create_as(path, actor, NodeKind::File)?;
+                vfs.open_as(path, actor, access)?
             }
             result => result?,
         };
         if truncate {
-            vfs.truncate(path, 0)?;
+            vfs.truncate_node(node, 0)?;
         }
         Ok(node)
+    })
+}
+
+pub fn metadata_as(path: &str, actor: Owner) -> Result<Metadata, VfsError> {
+    with_vfs(|vfs| vfs.node_metadata(vfs.open_as(path, actor, 0)?))
+}
+
+pub fn mkdir_as(path: &str, actor: Owner) -> Result<(), VfsError> {
+    with_vfs(|vfs| vfs.create_as(path, actor, NodeKind::Directory).map(|_| ()))
+}
+
+pub fn remove_as(path: &str, actor: Owner) -> Result<(), VfsError> {
+    with_vfs(|vfs| {
+        let node = vfs.open_as(path, actor, 0)?;
+        vfs.check_parent(path, actor)?;
+        remove_open_node(vfs, path, node)
+    })
+}
+
+pub fn chmod(path: &str, actor: Owner, mode: u16) -> Result<(), VfsError> {
+    with_vfs(|vfs| {
+        let node = vfs.open_as(path, actor, 0)?;
+        let mut permissions = vfs.node_metadata(node)?.permissions;
+        if actor.uid != 0 && actor.uid != permissions.owner.uid {
+            return Err(VfsError::PermissionDenied);
+        }
+        permissions.mode = mode;
+        vfs.set_permissions(node, permissions)
+    })
+}
+
+pub fn chown(path: &str, actor: Owner, owner: Owner) -> Result<(), VfsError> {
+    if actor.uid != 0 {
+        return Err(VfsError::PermissionDenied);
+    }
+    with_vfs(|vfs| {
+        let node = vfs.open_as(path, actor, 0)?;
+        let mut permissions = vfs.node_metadata(node)?.permissions;
+        permissions.owner = owner;
+        vfs.set_permissions(node, permissions)
     })
 }
 
@@ -232,13 +279,14 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
     with_vfs(|vfs| vfs.read_dir(path))
 }
 
-pub fn read_executable(path: &str) -> Result<Vec<u8>, VfsError> {
-    with_vfs(|vfs| executable_bytes(vfs, path))
+pub fn read_executable(path: &str, actor: Owner) -> Result<Vec<u8>, VfsError> {
+    with_vfs(|vfs| executable_bytes(vfs, path, actor))
 }
 
-fn executable_bytes(vfs: &Vfs, path: &str) -> Result<Vec<u8>, VfsError> {
+fn executable_bytes(vfs: &Vfs, path: &str, actor: Owner) -> Result<Vec<u8>, VfsError> {
     const MAX_ELF_BYTES: usize = 256 * 1024;
-    let metadata = vfs.metadata(path)?;
+    let node = vfs.open_as(path, actor, Permissions::SEARCH)?;
+    let metadata = vfs.node_metadata(node)?;
     if metadata.kind != NodeKind::File {
         return Err(VfsError::IsDirectory);
     }
@@ -251,7 +299,7 @@ fn executable_bytes(vfs: &Vfs, path: &str) -> Result<Vec<u8>, VfsError> {
         .try_reserve_exact(length)
         .map_err(|_| VfsError::NoSpace)?;
     bytes.resize(length, 0);
-    if vfs.read(path, 0, &mut bytes)? != length {
+    if vfs.read_node(node, 0, &mut bytes)? != length {
         return Err(VfsError::Io);
     }
     Ok(bytes)
@@ -308,11 +356,15 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
 pub fn remove(path: &str) -> Result<(), VfsError> {
     with_vfs(|vfs| {
         let node = vfs.open_node(path)?;
-        if crate::process::node_is_open(node) {
-            return Err(VfsError::Busy);
-        }
-        vfs.remove(path)
+        remove_open_node(vfs, path, node)
     })
+}
+
+fn remove_open_node(vfs: &mut Vfs, path: &str, node: OpenNode) -> Result<(), VfsError> {
+    if crate::process::node_is_open(node) {
+        return Err(VfsError::Busy);
+    }
+    vfs.remove(path)
 }
 
 pub fn mounts() -> Vec<MountInfo> {

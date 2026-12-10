@@ -1,11 +1,12 @@
 use crate::{
     block::{BlockDevice, BlockError, SECTOR_SIZE},
-    vfs::{DirEntry, FileSystem, Inode, Metadata, NodeKind, VfsError},
+    vfs::{DirEntry, FileSystem, Inode, Metadata, NodeKind, Owner, Permissions, VfsError},
 };
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 const MAGIC: &[u8; 8] = b"GENFS1\0\0";
-const VERSION: u32 = 1;
+const LEGACY_VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const INODE_COUNT: usize = 64;
 const INODE_SIZE: usize = 128;
 const INODES_PER_SECTOR: usize = SECTOR_SIZE / INODE_SIZE;
@@ -24,6 +25,7 @@ struct DiskInode {
     start_sector: u64,
     sector_count: u32,
     name: [u8; 64],
+    permissions: Permissions,
 }
 
 impl DiskInode {
@@ -36,6 +38,7 @@ impl DiskInode {
             start_sector: 0,
             sector_count: 0,
             name: [0; 64],
+            permissions: Permissions::root(0),
         }
     }
 
@@ -43,6 +46,7 @@ impl DiskInode {
         Self {
             kind: 2,
             parent: 1,
+            permissions: Permissions::root(0o755),
             ..Self::empty()
         }
     }
@@ -65,19 +69,19 @@ impl DiskInode {
 
 pub struct GenericFs {
     device: Box<dyn BlockDevice>,
+    version: u32,
 }
 
 impl GenericFs {
     pub fn mount(device: Box<dyn BlockDevice>) -> Result<Self, VfsError> {
         Self::check_size(device.sector_count())?;
-        let fs = Self { device };
         let mut superblock = [0u8; SECTOR_SIZE];
-        fs.device
-            .read_sector(0, &mut superblock)
-            .map_err(map_block)?;
+        device.read_sector(0, &mut superblock).map_err(map_block)?;
 
+        let version = read_u32(&superblock, 8);
+        let fs = Self { device, version };
         if &superblock[..8] != MAGIC
-            || read_u32(&superblock, 8) != VERSION
+            || !matches!(version, LEGACY_VERSION | VERSION)
             || read_u32(&superblock, 12) as usize != INODE_COUNT
             || read_u64(&superblock, 16) != DATA_START
             || read_u64(&superblock, 24) != fs.device.sector_count()
@@ -96,10 +100,13 @@ impl GenericFs {
         Ok(())
     }
 
-    /// Initialize GenericFS v1 metadata on a device explicitly selected by the caller.
+    /// Initialize GenericFS metadata on a device explicitly selected by the caller.
     pub fn format(device: Box<dyn BlockDevice>) -> Result<Self, VfsError> {
         Self::check_size(device.sector_count())?;
-        let fs = Self { device };
+        let fs = Self {
+            device,
+            version: VERSION,
+        };
         let zero = [0u8; SECTOR_SIZE];
         for sector in 0..DATA_START {
             fs.device.write_sector(sector, &zero).map_err(map_block)?;
@@ -125,7 +132,7 @@ impl GenericFs {
         self.device
             .read_sector(sector, &mut raw)
             .map_err(map_block)?;
-        decode_inode(&raw[offset..offset + INODE_SIZE])
+        decode_inode(&raw[offset..offset + INODE_SIZE], self.version)
     }
 
     fn write_inode(&self, inode: Inode, value: DiskInode) -> Result<(), VfsError> {
@@ -136,7 +143,7 @@ impl GenericFs {
         self.device
             .read_sector(sector, &mut raw)
             .map_err(map_block)?;
-        encode_inode(&mut raw[offset..offset + INODE_SIZE], value);
+        encode_inode(&mut raw[offset..offset + INODE_SIZE], value, self.version);
         self.device.write_sector(sector, &raw).map_err(map_block)
     }
 
@@ -159,7 +166,16 @@ impl GenericFs {
         Err(VfsError::NoSpace)
     }
 
-    fn create(&self, parent: Inode, name: &str, kind: u8) -> Result<Inode, VfsError> {
+    fn create_inode(
+        &self,
+        parent: Inode,
+        name: &str,
+        kind: NodeKind,
+        permissions: Permissions,
+    ) -> Result<Inode, VfsError> {
+        if self.version == LEGACY_VERSION && permissions.owner != Owner::default() {
+            return Err(VfsError::Unsupported);
+        }
         validate_disk_name(name)?;
         if self.read_inode(parent)?.node_kind()? != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
@@ -170,7 +186,11 @@ impl GenericFs {
 
         let inode = self.allocate_inode()?;
         let mut entry = DiskInode::empty();
-        entry.kind = kind;
+        entry.kind = match kind {
+            NodeKind::File => 1,
+            NodeKind::Directory => 2,
+        };
+        entry.permissions = permissions;
         entry.parent = parent;
         entry.name_len = name.len() as u8;
         entry.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -306,6 +326,7 @@ impl FileSystem for GenericFs {
         Ok(Metadata {
             inode,
             kind: entry.node_kind()?,
+            permissions: entry.permissions,
             len: if entry.kind == 1 { entry.len } else { 0 },
         })
     }
@@ -333,12 +354,24 @@ impl FileSystem for GenericFs {
         Ok(entries)
     }
 
-    fn create_file(&mut self, parent: Inode, name: &str) -> Result<Inode, VfsError> {
-        self.create(parent, name, 1)
+    fn create(
+        &mut self,
+        parent: Inode,
+        name: &str,
+        kind: NodeKind,
+        permissions: Permissions,
+    ) -> Result<Inode, VfsError> {
+        self.create_inode(parent, name, kind, permissions)
     }
 
-    fn create_dir(&mut self, parent: Inode, name: &str) -> Result<Inode, VfsError> {
-        self.create(parent, name, 2)
+    fn set_permissions(&mut self, inode: Inode, permissions: Permissions) -> Result<(), VfsError> {
+        if self.version == LEGACY_VERSION {
+            return Err(VfsError::Unsupported);
+        }
+        let mut entry = self.read_inode(inode)?;
+        entry.node_kind()?;
+        entry.permissions = permissions;
+        self.write_inode(inode, entry)
     }
 
     fn read(&self, inode: Inode, offset: usize, buffer: &mut [u8]) -> Result<usize, VfsError> {
@@ -461,10 +494,26 @@ fn validate_disk_name(name: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
-fn decode_inode(raw: &[u8]) -> Result<DiskInode, VfsError> {
+fn decode_inode(raw: &[u8], version: u32) -> Result<DiskInode, VfsError> {
     let mut name = [0u8; 64];
     name.copy_from_slice(&raw[32..96]);
+    let permissions = if version == LEGACY_VERSION {
+        Permissions::root(0o755)
+    } else {
+        let mode = read_u32(raw, 104);
+        if mode > u32::from(Permissions::MODE_MASK) {
+            return Err(VfsError::CorruptFilesystem);
+        }
+        Permissions {
+            owner: Owner {
+                uid: read_u32(raw, 96),
+                gid: read_u32(raw, 100),
+            },
+            mode: mode as u16,
+        }
+    };
     let entry = DiskInode {
+        permissions,
         kind: raw[0],
         name_len: raw[2],
         parent: read_u64(raw, 4),
@@ -479,7 +528,7 @@ fn decode_inode(raw: &[u8]) -> Result<DiskInode, VfsError> {
     Ok(entry)
 }
 
-fn encode_inode(raw: &mut [u8], entry: DiskInode) {
+fn encode_inode(raw: &mut [u8], entry: DiskInode, version: u32) {
     raw.fill(0);
     raw[0] = entry.kind;
     raw[2] = entry.name_len;
@@ -488,6 +537,11 @@ fn encode_inode(raw: &mut [u8], entry: DiskInode) {
     write_u64(raw, 20, entry.start_sector);
     write_u32(raw, 28, entry.sector_count);
     raw[32..96].copy_from_slice(&entry.name);
+    if version != LEGACY_VERSION {
+        write_u32(raw, 96, entry.permissions.owner.uid);
+        write_u32(raw, 100, entry.permissions.owner.gid);
+        write_u32(raw, 104, u32::from(entry.permissions.mode));
+    }
 }
 
 fn map_block(error: BlockError) -> VfsError {
@@ -602,6 +656,58 @@ mod tests {
         let fs = GenericFs::mount(device).unwrap();
         let vfs = Vfs::new(Box::new(fs));
         assert_eq!(vfs.read_all("/etc/config").unwrap(), b"persistent");
+    }
+
+    #[test]
+    fn permissions_survive_remount_and_legacy_inodes_keep_default_access() {
+        let (original, bytes) = device();
+        let disk = || {
+            Box::new(SharedMemoryBlock {
+                sectors: 256,
+                bytes: bytes.clone(),
+                fail_write_at: Arc::new(AtomicU64::new(u64::MAX)),
+            })
+        };
+        let mut vfs = Vfs::new(Box::new(GenericFs::format(original).unwrap()));
+        vfs.create_file("/startup").unwrap();
+        vfs.write("/startup", 0, b"data").unwrap();
+        let node = vfs.open_node("/startup").unwrap();
+        let owner = Owner { uid: 123, gid: 456 };
+        let permissions = Permissions { owner, mode: 0o640 };
+        vfs.set_permissions(node, permissions).unwrap();
+        drop(vfs);
+        let vfs = Vfs::new(Box::new(GenericFs::mount(disk()).unwrap()));
+        assert_eq!(vfs.metadata("/startup").unwrap().permissions, permissions);
+        assert!(vfs
+            .open_as("/startup", Owner { uid: 789, gid: 456 }, Permissions::READ)
+            .is_ok());
+        assert_eq!(
+            vfs.open_as("/startup", Owner { uid: 789, gid: 0 }, Permissions::READ),
+            Err(VfsError::PermissionDenied)
+        );
+        drop(vfs);
+
+        // Model a v1 disk with the same tree. Its inode fields did not store access modes.
+        write_u32(&mut bytes.lock().unwrap(), 8, LEGACY_VERSION);
+        let mut legacy = Vfs::new(Box::new(GenericFs::mount(disk()).unwrap()));
+        assert_eq!(
+            legacy.metadata("/startup").unwrap().permissions,
+            Permissions::root(0o755)
+        );
+        assert_eq!(
+            legacy.set_permissions(node, permissions),
+            Err(VfsError::Unsupported)
+        );
+        assert_eq!(legacy.read_all("/startup").unwrap(), b"data");
+        legacy.write("/startup", 0, b"old!").unwrap();
+        drop(legacy);
+        assert_eq!(read_u32(&bytes.lock().unwrap(), 8), LEGACY_VERSION);
+        assert_eq!(
+            Vfs::new(Box::new(GenericFs::mount(disk()).unwrap()))
+                .read_all("/startup")
+                .unwrap(),
+            b"old!"
+        );
     }
 
     #[test]

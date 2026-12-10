@@ -91,29 +91,8 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
         SYS_CLOSE => crate::process::close_fd(arg0).unwrap_or_else(|error| error),
         SYS_DUP => crate::process::dup_fd(arg0).unwrap_or_else(|error| error),
         SYS_SEEK => crate::process::seek_fd(arg0, arg1).unwrap_or_else(|error| error),
-        SYS_KIND | SYS_MKDIR | SYS_REMOVE => {
-            let path = match user_path(arg0, arg1) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
-            if number == SYS_KIND {
-                return match crate::fs::metadata(&path) {
-                    Ok(info) => match info.kind {
-                        kernel_core::vfs::NodeKind::File => 1,
-                        kernel_core::vfs::NodeKind::Directory => 2,
-                    },
-                    Err(error) => crate::process::fs_error(error),
-                };
-            }
-            if let Err(error) = crate::process::require_root() {
-                return error;
-            }
-            let result = if number == SYS_MKDIR {
-                crate::fs::mkdir(&path)
-            } else {
-                crate::fs::remove(&path)
-            };
-            result.map_or_else(crate::process::fs_error, |()| 0)
+        SYS_KIND | SYS_MKDIR | SYS_REMOVE | SYS_STAT_PERMISSIONS | SYS_CHMOD | SYS_CHOWN => {
+            file_operation(number, arg0, arg1, arg2).unwrap_or_else(|error| error)
         }
         SYS_GET_ID => crate::process::get_id(arg0 != 0).unwrap_or_else(|error| error),
         SYS_SET_IDS => crate::process::change_ids(arg0, arg1).unwrap_or_else(|error| error),
@@ -174,7 +153,7 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             }
         }
         SYS_SPAWN => match user_path(arg0, arg1) {
-            Ok(path) => crate::process::spawn_child(&path).unwrap_or(ENOENT),
+            Ok(path) => crate::process::spawn_child(&path).unwrap_or_else(|error| error),
             Err(error) => error,
         },
         SYS_WAIT => {
@@ -262,6 +241,51 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
         }
         _ => ENOSYS,
     }
+}
+
+fn file_operation(number: u64, address: u64, size: u64, argument: u64) -> Result<u64, u64> {
+    use crate::{fs, process};
+    use kernel_core::vfs::{NodeKind, Owner, Permissions};
+
+    let path = user_path(address, size)?;
+    let actor = process::current_owner()?;
+    match number {
+        SYS_MKDIR => fs::mkdir_as(&path, actor),
+        SYS_REMOVE => fs::remove_as(&path, actor),
+        SYS_CHMOD => {
+            if argument > u64::from(Permissions::MODE_MASK) {
+                return Err(EINVAL);
+            }
+            fs::chmod(&path, actor, argument as u16)
+        }
+        SYS_CHOWN => fs::chown(
+            &path,
+            actor,
+            Owner {
+                uid: argument as u32,
+                gid: (argument >> 32) as u32,
+            },
+        ),
+        SYS_KIND | SYS_STAT_PERMISSIONS => {
+            let metadata = fs::metadata_as(&path, actor).map_err(process::fs_error)?;
+            if number == SYS_KIND {
+                return Ok(match metadata.kind {
+                    NodeKind::File => 1,
+                    NodeKind::Directory => 2,
+                });
+            }
+            let permissions = metadata.permissions;
+            let mut bytes = [0; core::mem::size_of::<FilePermissions>()];
+            bytes[..4].copy_from_slice(&permissions.owner.uid.to_le_bytes());
+            bytes[4..8].copy_from_slice(&permissions.owner.gid.to_le_bytes());
+            bytes[8..].copy_from_slice(&u32::from(permissions.mode).to_le_bytes());
+            crate::mm::copy_to_user(argument, &bytes, bytes.len()).map_err(|_| EFAULT)?;
+            return Ok(0);
+        }
+        _ => unreachable!("not a filesystem syscall"),
+    }
+    .map_err(process::fs_error)?;
+    Ok(0)
 }
 
 fn user_path(address: u64, size: u64) -> Result<alloc::string::String, u64> {

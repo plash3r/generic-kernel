@@ -128,8 +128,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "image lock is poisoned")?
         .sync_all()?;
     println!(
-        "formatted {} as GenericFS v1 ({} sectors)",
+        "formatted {} as GenericFS v{} ({} sectors)",
         path.display(),
+        kernel_core::genericfs::VERSION,
         sectors
     );
     Ok(())

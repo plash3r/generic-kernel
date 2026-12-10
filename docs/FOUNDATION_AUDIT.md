@@ -35,8 +35,8 @@ single-CPU QEMU on x86_64. The x128 reference image remains independently tested
 ## Remaining work
 
 Implement synchronous fault handlers, shared and timed futex waits, and named IPC endpoints.
-Extend per-inode permission checks and descriptor unlink semantics. Implement
-ext2, FAT32 and ext4 read/write and JBD2 replay. Design and test GenericFS v2
-and its offline migration. The existing native UAPI still needs a separate
+Extend inode permissions with supplementary groups and sticky directories.
+Implement descriptor unlink semantics, ext2, FAT32 and ext4 read/write
+and JBD2 replay. Expand GenericFS capacity and recovery. The existing native UAPI still needs a separate
 Linux x86_64 entry and ELF personality, including the Linux startup stack,
 Linux TLS setup and an interpreter path for dynamic applications.

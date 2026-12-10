@@ -52,8 +52,8 @@ The emergency COM1 console handles init startup or exit failures. The debug
 image additionally provides the legacy framebuffer diagnostics as an init
 failure fallback.
 
-To boot a persistent GenericFS root in QEMU, create a root image and build
-the separate boot image:
+Create a root image and build the separate boot image to boot GenericFS as
+the persistent root in QEMU.
 
 ```sh
 bash scripts/rootfs.sh create
@@ -111,7 +111,22 @@ It returns through the supplied userspace restorer, which invokes
 `sigreturn`; the saved CPU context remains in the kernel. A second handled
 signal stays pending until the current handler returns.
 
-UID/GID changes from root are supported, and device controls and filesystem
-mutation are restricted. Per-inode access modes, synchronous
-fault handlers, a Linux stack/ELF personality and extended CPU state remain
-future work.
+The VFS checks directory search permissions on every traversed component and
+uses the caller's primary UID and GID to select the owner, group or other
+permission bits. File opens check requested access. Create and remove check
+write and search on the parent. Spawn and exec require execute permission.
+Open descriptors retain granted access after mode or credential changes.
+UID 0 can bypass access checks. Regular executables require an execute bit
+for every user. New files and directories use modes `0644` and `0755`.
+
+`stat_permissions(path, len, &FilePermissions)` returns UID, GID and mode.
+`chmod(path, len, mode)` accepts the low nine permission bits from the owner
+or UID 0. `chown(path, len, pack_owner(uid, gid))` requires UID 0. The shell
+exposes these operations through `stat PATH`, `chmod MODE PATH` and
+`chown UID:GID PATH`.
+Supplementary groups, sticky bits, set-ID bits, ACLs and umask remain future
+work. The tmpfs root stays owned by UID 0 with mode `0755`.
+
+UID/GID changes from root are supported, and device controls remain restricted.
+Synchronous fault handlers, a Linux stack/ELF personality and extended CPU
+state remain future work.

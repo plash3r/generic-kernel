@@ -71,6 +71,7 @@ extern "C" fn generic_main() -> ! {
     verify_threads();
     verify_blocking_pipes();
     verify_storage();
+    verify_permissions();
 
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
     assert_eq!(call(SYS_GET_ID, 0, 0, 0), 1000);
@@ -635,6 +636,93 @@ fn verify_threads() {
     assert_eq!(call(SYS_MUNMAP, stack1, THREAD_STACK, 0), 0);
     assert_eq!(call(SYS_SET_FS_BASE, 0, 0, 0), 0);
     print(b"GENERIC UAPI: native threads, TLS and futex verified\n");
+}
+
+fn verify_permissions() {
+    let owned_dir = b"/tmp/owned";
+    let shared_file = b"/tmp/owned/group";
+    let private_file = b"/tmp/owned/owner-class";
+    let program = b"/bin/preempt-short";
+    let create = OPEN_WRITE | OPEN_CREATE;
+    let owner = pack_owner(1000, 1001);
+    assert_eq!(path_call(SYS_MKDIR, owned_dir, 0), 0);
+    assert_eq!(path_call(SYS_CHOWN, owned_dir, owner), 0);
+
+    let fd = path_call(SYS_OPEN, shared_file, create);
+    assert!(!is_error(fd));
+    assert_eq!(write(fd, b"group-read-write"), 16);
+    release_fd(fd);
+    assert_eq!(path_call(SYS_CHOWN, shared_file, pack_owner(2000, 1001)), 0);
+    assert_eq!(path_call(SYS_CHMOD, shared_file, 0o660), 0);
+
+    let fd = path_call(SYS_OPEN, private_file, create);
+    assert!(!is_error(fd));
+    release_fd(fd);
+    assert_eq!(path_call(SYS_CHOWN, private_file, owner), 0);
+    assert_eq!(path_call(SYS_CHMOD, private_file, 0o040), 0);
+    assert_eq!(path_call(SYS_CHMOD, program, 0o700), 0);
+
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
+        let owned_file = b"/tmp/owned/new";
+        let fd = path_call(SYS_OPEN, owned_file, create);
+        assert!(!is_error(fd));
+        release_fd(fd);
+        let mut permissions = FilePermissions::default();
+        assert_eq!(
+            path_call(
+                SYS_STAT_PERMISSIONS,
+                owned_file,
+                &mut permissions as *mut FilePermissions as u64
+            ),
+            0
+        );
+        assert_eq!(
+            permissions,
+            FilePermissions {
+                uid: 1000,
+                gid: 1001,
+                mode: 0o644
+            }
+        );
+        assert_eq!(path_call(SYS_CHOWN, owned_file, 0), EPERM);
+        assert_eq!(path_call(SYS_CHMOD, owned_file, 0o600), 0);
+        assert_eq!(path_call(SYS_CHMOD, shared_file, 0o777), EPERM);
+        assert_eq!(path_call(SYS_OPEN, private_file, OPEN_READ), EPERM);
+        assert_eq!(path_call(SYS_EXEC, program, 0), EPERM);
+        assert_eq!(path_call(SYS_SPAWN, program, 0), EPERM);
+        assert_eq!(path_call(SYS_OPEN, b"/etc/README", create), EPERM);
+        let fd = path_call(SYS_OPEN, shared_file, OPEN_READ | OPEN_WRITE);
+        assert!(!is_error(fd));
+        let mut byte = [0];
+        assert_eq!(read(SYS_READ, fd, &mut byte), 1);
+        assert_eq!(byte, [b'g']);
+        assert_eq!(write(fd, b"R"), 1);
+        release_fd(fd);
+        assert_eq!(path_call(SYS_MKDIR, b"/tmp/owned/sub", 0), 0);
+        assert_eq!(path_call(SYS_REMOVE, b"/tmp/owned/sub", 0), 0);
+        assert_eq!(path_call(SYS_REMOVE, owned_file, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait_status(child), 0);
+    assert_eq!(path_call(SYS_CHMOD, program, 0o755), 0);
+    assert_eq!(path_call(SYS_CHMOD, owned_dir, 0o700), 0);
+
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        assert_eq!(call(SYS_SET_IDS, 1002, 1001, 0), 0);
+        assert_eq!(path_call(SYS_KIND, shared_file, 0), EPERM);
+        assert_eq!(path_call(SYS_OPEN, b"/tmp/owned/../visible", create), EPERM);
+        exit(0);
+    }
+    assert_eq!(wait_status(child), 0);
+    assert_eq!(path_call(SYS_REMOVE, shared_file, 0), 0);
+    assert_eq!(path_call(SYS_REMOVE, private_file, 0), 0);
+    assert_eq!(path_call(SYS_REMOVE, owned_dir, 0), 0);
+    print(b"GENERIC UAPI: inode permissions and pathname search verified\n");
 }
 
 fn verify_storage() {

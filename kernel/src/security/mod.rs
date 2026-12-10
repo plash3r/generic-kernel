@@ -1,4 +1,5 @@
 use generic_uapi::{EINVAL, EPERM};
+use kernel_core::vfs::Owner;
 
 #[derive(Clone, Copy, Default)]
 pub struct Credentials {
@@ -7,6 +8,13 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub fn file_owner(self) -> Owner {
+        Owner {
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
+
     pub fn require_root(self) -> Result<(), u64> {
         if self.uid == 0 {
             Ok(())

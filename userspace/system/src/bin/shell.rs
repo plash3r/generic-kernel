@@ -63,7 +63,7 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
     let args = args.trim_start();
     match command {
         "" => return,
-        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append exec reboot halt exit\r\n"),
+        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append stat chmod chown exec reboot halt exit\r\n"),
         "echo" => {
             print(args.as_bytes());
             print(b"\r\n");
@@ -93,6 +93,7 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
                 _ => print(b"generic: invalid executable path\r\n"),
             }
         }
+        "stat" | "chmod" | "chown" => file_permissions(command, args, &cwd[..*cwd_len]),
         "cd" | "ls" | "cat" | "mkdir" | "touch" | "rm" | "write" | "append" => {
             let (argument, text) = match command {
                 "write" | "append" => args.split_once(' ').unwrap_or((args, "")),
@@ -146,6 +147,68 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
         }
         _ => print(b"generic: unknown command\r\n"),
     }
+}
+
+fn file_permissions(command: &str, args: &str, cwd: &[u8]) {
+    let (path, operation, value) = match command {
+        "stat" => (args, SYS_STAT_PERMISSIONS, 0),
+        "chmod" => {
+            let Some((mode, path)) = args.split_once(' ') else {
+                print(b"usage: chmod MODE PATH\r\n");
+                return;
+            };
+            let Ok(mode) = u16::from_str_radix(mode, 8) else {
+                print(b"generic: invalid mode\r\n");
+                return;
+            };
+            (path.trim_start(), SYS_CHMOD, u64::from(mode))
+        }
+        "chown" => {
+            let Some((owner, path)) = args.split_once(' ') else {
+                print(b"usage: chown UID:GID PATH\r\n");
+                return;
+            };
+            let Some((uid, gid)) = owner.split_once(':') else {
+                print(b"generic: expected numeric UID:GID\r\n");
+                return;
+            };
+            let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) else {
+                print(b"generic: expected numeric UID:GID\r\n");
+                return;
+            };
+            (path.trim_start(), SYS_CHOWN, pack_owner(uid, gid))
+        }
+        _ => unreachable!(),
+    };
+    let mut buffer = [0; PATH_CAPACITY];
+    let Some(len) = normalize(cwd, path.as_bytes(), &mut buffer).filter(|_| !path.is_empty())
+    else {
+        print(b"generic: path required or too long\r\n");
+        return;
+    };
+    let path = &buffer[..len];
+    if operation != SYS_STAT_PERMISSIONS {
+        report(path_call(operation, path, value));
+        return;
+    }
+
+    let mut permissions = FilePermissions::default();
+    let result = path_call(
+        operation,
+        path,
+        &mut permissions as *mut FilePermissions as u64,
+    );
+    if is_error(result) {
+        report(result);
+        return;
+    }
+    print(b"uid=");
+    print_decimal(u64::from(permissions.uid));
+    print(b" gid=");
+    print_decimal(u64::from(permissions.gid));
+    print(b" mode=");
+    print(&[6, 3, 0].map(|shift| b'0' + ((permissions.mode >> shift) & 7) as u8));
+    print(b"\r\n");
 }
 
 fn normalize(cwd: &[u8], path: &[u8], output: &mut [u8]) -> Option<usize> {

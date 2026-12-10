@@ -4,11 +4,11 @@ Generic now has a layered storage path:
 
 1. kernel_core::block::BlockDevice — synchronous 512-byte sector interface.
 2. x86_64 legacy virtio-blk PCI driver — DMA-backed queue with polling completion.
-3. GenericFS v1 — persistent filesystem backend implementing the VFS FileSystem trait.
-4. VFS mount table — GenericFS can be mounted from an entire device or a GPT/MBR partition. The first detected GenericFS volume is mounted at `/mnt`; subsequent volumes are mounted below `/vol` by partition number.
+3. GenericFS — persistent filesystem backend implementing the VFS filesystem trait.
+4. VFS mount table — GenericFS can be mounted from an entire device or a GPT/MBR partition. In a standard boot, the first GenericFS volume mounts at `/mnt` and subsequent volumes mount below `/vol` by partition number. A separate boot image can select an explicit device or partition as the root.
 5. initramfs — build-generated read-only boot payload unpacked into the root ramfs.
 
-## GenericFS v1
+## GenericFS disk format
 
 GenericFS is intentionally small and independent of the device driver. The
 on-disk layout uses:
@@ -21,9 +21,14 @@ Directories are represented by parent inode IDs and names. Regular files store
 a byte length plus their contiguous data extent. Removing a file releases its
 extent implicitly because free-space discovery scans live inode extents.
 
-This first format prioritizes correctness and inspectability over scalability.
-It does not yet provide journaling, checksums, permissions, timestamps or crash
-recovery beyond validating the superblock and inode records.
+The formatter creates version 2. It retains the version 1 signature and layout,
+sets the superblock version to 2, and uses three little-endian 32-bit words in
+each inode for UID, GID and mode at offsets 96, 100 and 104. Mode stores the
+ordinary owner, group and other read, write and execute bits. Version 1 disks
+remain readable and writable with effective ownership `0:0` and mode `0755`.
+An attempt to change ownership or mode on version 1 returns `ENOSYS`.
+Version 1 volumes retain their format across mounts. Use a newly formatted
+image and copy files to migrate.
 
 ## virtio-blk
 
@@ -32,20 +37,16 @@ PCI configuration mechanism #1. It negotiates the mandatory legacy feature
 set, allocates virtqueue and request buffers directly from the PMM as DMA
 pages, and issues synchronous single-sector requests.
 
-Polling is deliberate for the current kernel stage: Generic does not yet have
-the APIC/IOAPIC interrupt routing required for a proper interrupt-driven block
-driver. The BlockDevice interface does not expose that implementation detail,
-so the driver can move to interrupts later.
+The transport polls for completion. The BlockDevice interface permits a
+future transport to handle completion with interrupts.
 
 ## initramfs
 
-kernel/build.rs walks the initramfs directory and generates a compact GIR1
-archive at build time. The kernel unpacks this archive into the root ramfs
-before persistent storage is mounted.
-
-The current image seeds /etc, /bin and boot documentation. This is the path
-that will later carry the first user-mode init binary once ELF/ring3 support is
-available.
+The userspace build packages PID 1, the shell, boot documentation and optional
+GUI into a GIR1 archive. The default boot unpacks it into ramfs. The opt-in
+persistent-root boot adds a GIRR header with a four-byte little-endian selector
+before that same fallback archive. Selector zero means the whole VirtIO disk.
+A positive selector refers to the discovered GPT or MBR partition number.
 
 ## Running with persistent storage
 
@@ -72,6 +73,19 @@ filesystem metadata. It does not securely erase old data.
 At boot, GenericFS mounting only reads metadata. An unrecognized or invalid
 volume is skipped, leaving the initramfs available.
 
+## Running with a persistent root
+
+    bash scripts/rootfs.sh create
+    bash scripts/rootfs.sh boot
+    python3 scripts/run.py --rootfs
+
+The create command seeds a new GenericFS image from the release userspace
+archive. The boot command builds the boot image separately and accepts an
+optional partition number. Use `--storage-image` to attach a partitioned
+disk. Root selection checks the filesystem, mount directories and executable
+images before publishing the root. The fallback stays available if these
+checks fail. If PID 1 exits, recovery proceeds through the emergency console.
+
 ## Acceptance test
 
 Create an isolated image with a known fixture file. A smoke-only userspace
@@ -83,14 +97,16 @@ second boot:
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage recovered
 
 CI also reads the same fixture from bounded MBR and GPT partitions. It boots the normal image with blank and unknown writable disks attached
-and compares their SHA-256 hashes before and after boot.
+and compares their SHA-256 hashes before and after boot. Persistent-root
+checks boot raw, MBR and GPT images, recover file contents and access modes
+after reboot, and verify that an invalid root falls back without disk changes.
 
 ## Current limits
 
 - the driver is the legacy transitional virtio-blk transport used by QEMU;
 - I/O is synchronous and polling;
 - GenericFS uses a fixed 64-inode table and contiguous extents;
-- no journal, fsck, permissions, timestamps, symlinks or hard links yet;
+- journal, fsck, timestamps, symlinks and hard links are future work;
 - no page cache/writeback layer yet;
 - AHCI/NVMe and VirtIO-SCSI remain future device backends.
 

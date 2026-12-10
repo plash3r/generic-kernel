@@ -40,8 +40,8 @@ The x86_64 path provides a no_std Rust kernel with:
 - interrupt-driven PS/2 keyboard and mouse event queues with wheel detection;
 - bootloader-provided GIR1 ramdisk, VFS mount routing and independent tmpfs,
   devfs, procfs and sysfs mounts;
-- legacy virtio-blk, bounded GPT/MBR partition views and GenericFS v1
-  mounted at /mnt when detected;
+- legacy virtio-blk, bounded GPT/MBR partitions and GenericFS v2 with
+  inode ownership, access modes and an opt-in persistent root;
 - an emergency serial console and a diagnostic-only framebuffer console with
   runtime font configuration and the Recontrol ABI probe;
 - hybrid ISO and disk boot smoke tests.

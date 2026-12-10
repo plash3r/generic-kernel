@@ -3,7 +3,7 @@ use crate::security::Credentials;
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use generic_uapi::*;
-use kernel_core::vfs::{OpenNode, VfsError};
+use kernel_core::vfs::{OpenNode, Owner, Permissions, VfsError};
 use kernel_core::{
     elf::ElfImage,
     vm::{self, Access, VmError},
@@ -119,7 +119,7 @@ fn kernel_space() -> crate::mm::AddressSpace {
 
 #[cfg(not(feature = "smoke"))]
 pub fn supervise_init() -> Result<u64, &'static str> {
-    let (pid, _) = spawn_program(0, "/bin/init", 16)?;
+    let (pid, _) = spawn_program(0, "/bin/init", 16).map_err(|_| "failed to start /bin/init")?;
     assert_eq!(pid, 1, "init owns PID 1");
     loop {
         if let Some(exit) = child_exit(0, pid)? {
@@ -304,9 +304,9 @@ fn finish_thread(pid: u64, tid: u64, exit: Exit, group: bool) {
     LAST_EXIT.store(exit.status(), Ordering::SeqCst);
 }
 
-fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), &'static str> {
+fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), u64> {
     let pid = create_process(parent, path, stack_pages)?;
-    schedule_process(pid).map_err(|_| "failed to schedule process")
+    schedule_process(pid)
 }
 
 fn schedule_process(pid: u64) -> Result<(u64, u64), u64> {
@@ -323,8 +323,8 @@ fn schedule_process(pid: u64) -> Result<(u64, u64), u64> {
     Err(EAGAIN)
 }
 
-pub fn spawn_child(path: &str) -> Result<u64, &'static str> {
-    let parent = current_pid()?;
+pub fn spawn_child(path: &str) -> Result<u64, u64> {
+    let parent = current_pid().map_err(|_| EPERM)?;
     spawn_program(parent, path, 16).map(|(pid, _)| pid)
 }
 
@@ -507,7 +507,7 @@ pub fn uapi_smoke_test() {
 
 #[cfg(feature = "smoke")]
 fn run_program(path: &str, stack_pages: u64) -> Result<Exit, &'static str> {
-    let pid = create_process(0, path, stack_pages)?;
+    let pid = create_process(0, path, stack_pages).map_err(|_| "failed to create test process")?;
     run_process(pid);
     let exit = child_exit(0, pid)?.ok_or("process did not exit")?;
     reap(0, pid);
@@ -520,10 +520,9 @@ struct Program {
     address_space: crate::mm::UserAddressSpace,
 }
 
-fn prepare_program(name: String, stack_pages: u64) -> Result<Program, &'static str> {
-    let bytes =
-        crate::fs::read_executable(&name).map_err(|_| "could not read userspace program")?;
-    let (entry, address_space) = load_program(&bytes, stack_pages)?;
+fn prepare_program(name: String, stack_pages: u64, actor: Owner) -> Result<Program, u64> {
+    let bytes = crate::fs::read_executable(&name, actor).map_err(fs_error)?;
+    let (entry, address_space) = load_program(&bytes, stack_pages).map_err(|_| ENOENT)?;
     Ok(Program {
         name,
         entry,
@@ -549,7 +548,7 @@ fn load_program(
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {
-    with_current(|process| {
+    let actor = with_current(|process| {
         if process
             .threads
             .iter()
@@ -559,41 +558,46 @@ pub fn queue_exec(path: String) -> Result<(), u64> {
         {
             return Err(EBUSY);
         }
-        Ok(())
+        Ok(process.credentials.file_owner())
     })?;
-    let image = prepare_program(path, 16).map_err(|_| ENOENT)?;
+    let image = prepare_program(path, 16, actor)?;
     with_current(|process| {
         process.pending_image = Some(image);
         Ok(())
     })
 }
 
-fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'static str> {
-    if PROCESSES.lock().len() >= MAX_PROCESSES {
-        return Err("process table is full");
-    }
-    let program = prepare_program(String::from(path), stack_pages)?;
+fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, u64> {
+    let credentials = {
+        let processes = PROCESSES.lock();
+        if processes.len() >= MAX_PROCESSES {
+            return Err(EAGAIN);
+        }
+        if parent == 0 {
+            Credentials::default()
+        } else {
+            processes
+                .iter()
+                .find(|process| process.pid == parent)
+                .ok_or(EPERM)?
+                .credentials
+        }
+    };
+    let program = prepare_program(String::from(path), stack_pages, credentials.file_owner())?;
     let process_root = program.address_space.handle().root;
     let mut processes = PROCESSES.lock();
-    processes
-        .try_reserve(1)
-        .map_err(|_| "process table allocation failed")?;
-    let (fds, credentials) = match processes.iter().find(|process| process.pid == parent) {
-        Some(parent) => (inherit_fds(&parent.fds)?, parent.credentials),
-        None => (
-            vec![
-                Some(FdKind::Stdin),
-                Some(FdKind::Stdout),
-                Some(FdKind::Stderr),
-            ],
-            Credentials::default(),
-        ),
+    processes.try_reserve(1).map_err(|_| ENOMEM)?;
+    let fds = match processes.iter().find(|process| process.pid == parent) {
+        Some(parent) => inherit_fds(&parent.fds).map_err(|_| ENOMEM)?,
+        None => vec![
+            Some(FdKind::Stdin),
+            Some(FdKind::Stdout),
+            Some(FdKind::Stderr),
+        ],
     };
-    let pid = next_pid().ok_or("PID space exhausted")?;
+    let pid = next_pid().ok_or(EAGAIN)?;
     let mut threads = Vec::new();
-    threads
-        .try_reserve_exact(1)
-        .map_err(|_| "thread allocation failed")?;
+    threads.try_reserve_exact(1).map_err(|_| ENOMEM)?;
     threads.push(Thread::new(pid, None));
     processes.push(Process {
         pid,
@@ -757,6 +761,8 @@ pub fn fs_error(error: VfsError) -> u64 {
         VfsError::NotFound => ENOENT,
         VfsError::Busy => EBUSY,
         VfsError::ReadOnly => EROFS,
+        VfsError::PermissionDenied => EPERM,
+        VfsError::Unsupported => ENOSYS,
         VfsError::InvalidPath | VfsError::InvalidName | VfsError::NotDirectory => EINVAL,
         _ => EIO,
     }
@@ -770,20 +776,25 @@ pub fn open_fd(path: &str, flags: u64) -> Result<u64, u64> {
     {
         return Err(EINVAL);
     }
-    if flags & OPEN_WRITE != 0 {
-        require_root()?;
-    }
-    with_current(|process| {
+    let actor = with_current(|process| {
         if process.fds.len() >= 256 && process.fds.iter().all(Option::is_some) {
             return Err(EMFILE);
         }
         if process.fds.iter().all(Option::is_some) {
             process.fds.try_reserve(1).map_err(|_| EMFILE)?;
         }
-        Ok(())
+        Ok(process.credentials.file_owner())
     })?;
-    let node = crate::fs::open(path, flags & OPEN_CREATE != 0, flags & OPEN_TRUNCATE != 0)
-        .map_err(fs_error)?;
+    let access = u16::from(flags & OPEN_READ != 0) * Permissions::READ
+        | u16::from(flags & OPEN_WRITE != 0) * Permissions::WRITE;
+    let node = crate::fs::open(
+        path,
+        actor,
+        access,
+        flags & OPEN_CREATE != 0,
+        flags & OPEN_TRUNCATE != 0,
+    )
+    .map_err(fs_error)?;
     let file = FdKind::File(Arc::new(OpenFile {
         node,
         offset: Mutex::new(0),
@@ -1099,6 +1110,10 @@ pub fn with_vm<T>(
         let space = process.address_space.as_mut().ok_or(EINVAL)?;
         operation(space).map_err(vm_error)
     })
+}
+
+pub fn current_owner() -> Result<Owner, u64> {
+    with_current(|process| Ok(process.credentials.file_owner()))
 }
 
 pub fn require_root() -> Result<(), u64> {
