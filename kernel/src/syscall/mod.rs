@@ -109,6 +109,11 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             })
             .unwrap_or_else(|error| error)
         }
+        SYS_MMAP_FILE => crate::process::map_file(arg0, arg1, arg2).unwrap_or_else(|error| error),
+        SYS_SHM_CREATE => crate::process::create_shared_memory(arg0).unwrap_or_else(|error| error),
+        SYS_MMAP_SHARED => {
+            crate::process::map_shared_memory(arg0, arg1, arg2).unwrap_or_else(|error| error)
+        }
         SYS_PIPE => {
             if crate::mm::validate_user_range(arg0, 16, true).is_err() {
                 return EFAULT;

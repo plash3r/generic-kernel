@@ -30,13 +30,24 @@ failure fallback.
 The native anonymous VM calls are `mmap(hint, length, prot)`,
 `munmap(address, length)`, `mprotect(address, length, prot)` and
 `brk(address)`. Anonymous ranges are populated with zeroed pages on demand.
-Unmapping releases their frame references. W^X is enforced
-for both loaded ELF segments and anonymous ranges. File-backed memory and shared mappings remain future work.
+Unmapping releases frame references. W^X is enforced for loaded ELF
+segments and mapped pages.
+
+- `mmap_file(fd, length, prot)` maps from offset zero of a readable RAMFS,
+  tmpfs or GenericFS file. Pages load on demand and a partial final page is
+  zero-filled. Stores are private and do not write back to the file. The
+  mapping holds the file open through descriptor close and partial unmaps.
+- `shm_create(length)` returns a descriptor for an anonymous shared object.
+  `mmap_shared(fd, hint, prot)` maps the entire object with a page-rounded
+  length. Writable aliases see one another's stores, including after fork.
+  These mappings cannot become executable. The last descriptor or mapping
+  releases the object.
+
 
 Native `fork()` resumes the child immediately after the system call with
 return value zero. The parent receives the child's PID. The child inherits
 credentials, descriptor references, the saved register state, VM ranges and
-the program break. Writable resident pages use Copy-on-Write, including
+the program break. Writable private resident pages use Copy-on-Write, including
 writes performed by kernel copyout. The child can be collected with
 `wait` and can replace its image with native `exec`.
 

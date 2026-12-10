@@ -22,7 +22,7 @@ single-CPU QEMU on x86_64. The x128 reference image remains independently tested
   shell, pinned Generic GUI, raw GenericFS persistence and GPT/MBR fixtures.
   The serial smoke exercises file operations and PID 1 service restart.
 - The smoke userspace program exercises shared FD offsets, UID/GID privilege
-  drop, pipes and termination delivery, anonymous demand paging, VM rights
+  drop, pipes and termination delivery, anonymous demand paging, VM rights, file-backed and shared mappings,
   and virtual filesystem reads. Separate probes exercise fault isolation,
   resource reclamation, native fork with Copy-on-Write and preemption of a
   user workload that never yields.
@@ -32,7 +32,8 @@ single-CPU QEMU on x86_64. The x128 reference image remains independently tested
 
 ## Remaining work
 
-Implement user threads, file-backed and shared mappings, general signal handlers and masks, blocking IPC and named endpoints.
+Implement user threads, general signal handlers and masks, blocking IPC and
+named endpoints.
 Extend per-inode permission checks and descriptor unlink semantics. Implement
 ext2, FAT32 and ext4 read/write and JBD2 replay. Design and test GenericFS v2
 and its offline migration. The existing native UAPI still needs a separate

@@ -293,6 +293,10 @@ impl FileSystem for GenericFs {
         "genericfs"
     }
 
+    fn supports_file_mapping(&self) -> bool {
+        true
+    }
+
     fn root_inode(&self) -> Inode {
         1
     }

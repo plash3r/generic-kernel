@@ -55,17 +55,18 @@ pub enum VmError {
 }
 
 #[derive(Clone, Debug)]
-struct Region {
+struct Region<B> {
     pages: Range<u64>,
     protection: Protection,
+    backing: Option<B>,
 }
 
-pub struct Map {
-    regions: Vec<Region>,
+pub struct Map<B = ()> {
+    regions: Vec<Region<B>>,
     program_break: u64,
 }
 
-impl Map {
+impl<B: Clone + PartialEq> Map<B> {
     pub const fn new() -> Self {
         Self {
             regions: Vec::new(),
@@ -96,6 +97,41 @@ impl Map {
     }
 
     pub fn map(&mut self, hint: u64, length: u64, protection: Protection) -> Result<u64, VmError> {
+        self.map_backed(hint, length, protection, |_| None)
+    }
+
+    pub fn backing_at(&self, address: u64) -> Option<&B> {
+        self.regions
+            .iter()
+            .find(|region| region.pages.contains(&address))
+            .and_then(|region| region.backing.as_ref())
+    }
+
+    pub fn intersects_backing(
+        &self,
+        start: u64,
+        length: u64,
+        predicate: impl Fn(&B) -> bool,
+    ) -> Result<bool, VmError> {
+        let range = mapping_range(start, length)?;
+        Ok(self.regions.iter().any(|region| {
+            overlaps(&region.pages, &range) && region.backing.as_ref().is_some_and(&predicate)
+        }))
+    }
+
+    pub fn any_backing(&self, predicate: impl Fn(&B) -> bool) -> bool {
+        self.regions
+            .iter()
+            .any(|region| region.backing.as_ref().is_some_and(&predicate))
+    }
+
+    pub fn map_backed(
+        &mut self,
+        hint: u64,
+        length: u64,
+        protection: Protection,
+        backing: impl FnOnce(u64) -> Option<B>,
+    ) -> Result<u64, VmError> {
         if length == 0 {
             return Err(VmError::Invalid);
         }
@@ -132,6 +168,7 @@ impl Map {
             Region {
                 pages: start..end,
                 protection,
+                backing: backing(start),
             },
         );
         Ok(start)
@@ -182,25 +219,33 @@ impl Map {
             .map_err(|_| VmError::NoSpace)?;
         for region in &self.regions {
             if !overlaps(&region.pages, &change) {
-                merge(&mut updated, region.pages.clone(), region.protection);
+                merge(
+                    &mut updated,
+                    region.pages.clone(),
+                    region.protection,
+                    &region.backing,
+                );
                 continue;
             }
             merge(
                 &mut updated,
                 region.pages.start..change.start.min(region.pages.end),
                 region.protection,
+                &region.backing,
             );
             if let Some(protection) = protection {
                 merge(
                     &mut updated,
                     region.pages.start.max(change.start)..region.pages.end.min(change.end),
                     protection,
+                    &region.backing,
                 );
             }
             merge(
                 &mut updated,
                 change.end.max(region.pages.start)..region.pages.end,
                 region.protection,
+                &region.backing,
             );
         }
         if updated.len() > MAX_REGIONS {
@@ -223,17 +268,29 @@ impl Map {
     }
 }
 
-fn merge(output: &mut Vec<Region>, pages: Range<u64>, protection: Protection) {
+fn merge<B: Clone + PartialEq>(
+    output: &mut Vec<Region<B>>,
+    pages: Range<u64>,
+    protection: Protection,
+    backing: &Option<B>,
+) {
     if pages.is_empty() {
         return;
     }
     if let Some(last) = output.last_mut() {
-        if last.protection == protection && last.pages.end == pages.start {
+        if last.protection == protection
+            && last.pages.end == pages.start
+            && &last.backing == backing
+        {
             last.pages.end = pages.end;
             return;
         }
     }
-    output.push(Region { pages, protection });
+    output.push(Region {
+        pages,
+        protection,
+        backing: backing.clone(),
+    });
 }
 
 fn mapping_range(start: u64, length: u64) -> Result<Range<u64>, VmError> {
@@ -264,7 +321,7 @@ mod tests {
 
     #[test]
     fn splits_protection_and_reuses_unmapped_holes() {
-        let mut map = Map::new();
+        let mut map: Map = Map::new();
         let base = map.map(0, 3 * PAGE_SIZE, Protection::READ_WRITE).unwrap();
         let read = Protection::from_bits(1).unwrap();
         map.protect(base + PAGE_SIZE, 1, read).unwrap();
@@ -287,7 +344,7 @@ mod tests {
 
     #[test]
     fn forked_metadata_keeps_independent_ranges_and_break() {
-        let mut parent = Map::new();
+        let mut parent: Map = Map::new();
         let base = parent.map(0, PAGE_SIZE, Protection::READ_WRITE).unwrap();
         parent.set_break(HEAP_BASE + PAGE_SIZE).unwrap();
 
@@ -302,8 +359,26 @@ mod tests {
     }
 
     #[test]
-    fn break_shrinks_only_complete_pages_and_lookup_obeys_permissions() {
+    fn splitting_a_backed_region_preserves_its_mapping_origin() {
         let mut map = Map::new();
+        let base = map
+            .map_backed(0, 3 * PAGE_SIZE, Protection::READ_WRITE, Some)
+            .unwrap();
+        let read = Protection::from_bits(1).unwrap();
+        map.protect(base + PAGE_SIZE, PAGE_SIZE, read).unwrap();
+        assert_eq!(map.backing_at(base + PAGE_SIZE), Some(&base));
+
+        map.unmap(base, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(map.backing_at(base + PAGE_SIZE), None);
+        assert_eq!(map.backing_at(base + 2 * PAGE_SIZE), Some(&base));
+        assert!(map
+            .intersects_backing(base + PAGE_SIZE, 2 * PAGE_SIZE, |origin| *origin == base)
+            .unwrap());
+    }
+
+    #[test]
+    fn break_shrinks_only_complete_pages_and_lookup_obeys_permissions() {
+        let mut map: Map = Map::new();
         assert_eq!(map.set_break(0).unwrap().0, HEAP_BASE);
         map.set_break(HEAP_BASE + 2 * PAGE_SIZE + 1).unwrap();
         let (_, released) = map.set_break(HEAP_BASE + PAGE_SIZE - 4).unwrap();

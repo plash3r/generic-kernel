@@ -161,6 +161,10 @@ pub fn write_node(
     })
 }
 
+pub fn file_mapping_length(node: OpenNode) -> Result<u64, VfsError> {
+    with_vfs(|vfs| vfs.file_mapping_length(node))
+}
+
 pub fn node_entries(node: OpenNode) -> Result<Vec<DirEntry>, VfsError> {
     with_vfs(|vfs| vfs.node_entries(node))
 }

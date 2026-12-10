@@ -30,6 +30,7 @@ enum FdKind {
     File(Arc<OpenFile>),
     PipeReader(Arc<crate::ipc::pipe::Endpoint>),
     PipeWriter(Arc<crate::ipc::pipe::Endpoint>),
+    SharedMemory(Arc<crate::mm::SharedMemory>),
 }
 
 struct OpenFile {
@@ -739,7 +740,7 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
             Ok(count)
         }
         FdKind::PipeWriter(writer) => writer.write(data),
-        FdKind::Stdin | FdKind::PipeReader(_) => Err(EBADF),
+        FdKind::Stdin | FdKind::PipeReader(_) | FdKind::SharedMemory(_) => Err(EBADF),
     }
 }
 
@@ -791,7 +792,37 @@ pub fn node_is_open(node: OpenNode) -> bool {
             .iter()
             .flatten()
             .any(|descriptor| matches!(descriptor, FdKind::File(file) if file.node == node))
+            || process
+                .address_space
+                .as_ref()
+                .is_some_and(|space| space.maps_file(node))
     })
+}
+
+pub fn map_file(fd: u64, length: u64, protection: u64) -> Result<u64, u64> {
+    let FdKind::File(file) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    if file.flags & OPEN_READ == 0 {
+        return Err(EBADF);
+    }
+    let file_length = crate::fs::file_mapping_length(file.node).map_err(fs_error)?;
+    if length == 0 || length > file_length {
+        return Err(EINVAL);
+    }
+    with_vm(|space| space.mmap_file(file.node, length, protection))
+}
+
+pub fn create_shared_memory(length: u64) -> Result<u64, u64> {
+    let object = crate::mm::SharedMemory::new(length).map_err(vm_error)?;
+    with_current(|process| insert_fd(process, FdKind::SharedMemory(object)))
+}
+
+pub fn map_shared_memory(fd: u64, hint: u64, protection: u64) -> Result<u64, u64> {
+    let FdKind::SharedMemory(object) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    with_vm(|space| space.mmap_shared(object, hint, protection))
 }
 
 pub fn get_id(group: bool) -> Result<u64, u64> {
@@ -817,7 +848,28 @@ pub fn resolve_copy_on_write(address: u64) -> bool {
 }
 
 pub fn resolve_demand_page(address: u64, access: Access) -> bool {
-    with_vm(|space| space.resolve_demand_page(address, access)).is_ok()
+    let Ok(file) = with_vm(|space| space.file_page(address, access)) else {
+        return false;
+    };
+    if let Some(file) = file {
+        // The VFS call happens outside the process table lock. On the bootstrap CPU
+        // this kernel path cannot switch tasks before installing the mapping.
+        let mut buffer = [0; PAGE_SIZE as usize];
+        let length = file.range.len();
+        if crate::fs::read_node(file.node, file.range.start, &mut buffer[..length]).is_err() {
+            return false;
+        }
+        with_vm(|space| space.resolve_demand_page(address, access, &buffer[..length])).is_ok()
+    } else {
+        with_vm(|space| space.resolve_demand_page(address, access, &[])).is_ok()
+    }
+}
+
+fn vm_error(error: VmError) -> u64 {
+    match error {
+        VmError::NoSpace | VmError::Unmapped => ENOMEM,
+        VmError::Invalid => EINVAL,
+    }
 }
 
 pub fn with_vm<T>(
@@ -825,10 +877,7 @@ pub fn with_vm<T>(
 ) -> Result<T, u64> {
     with_current(|process| {
         let space = process.address_space.as_mut().ok_or(EINVAL)?;
-        operation(space).map_err(|error| match error {
-            VmError::NoSpace | VmError::Unmapped => ENOMEM,
-            VmError::Invalid => EINVAL,
-        })
+        operation(space).map_err(vm_error)
     })
 }
 

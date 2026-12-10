@@ -47,6 +47,7 @@ extern "C" fn generic_main() -> ! {
 
     verify_vm();
     verify_fork();
+    verify_backed_vm();
 
     verify_ipc();
     verify_storage();
@@ -172,6 +173,89 @@ fn verify_fork() {
     }
     assert_eq!(call(SYS_MUNMAP, base, 3 * PAGE, 0), 0);
     print(b"GENERIC UAPI: fork and copy-on-write verified\n");
+}
+
+fn verify_backed_vm() {
+    const PAGE: u64 = 4096;
+    let path = b"/tmp/mmap-probe";
+    let fd = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_READ | OPEN_WRITE);
+    assert!(!is_error(fd));
+    assert_eq!(write(fd, b"A"), 1);
+    assert_eq!(call(SYS_SEEK, fd, 2 * PAGE, 0), 2 * PAGE);
+    assert_eq!(write(fd, b"Z"), 1);
+    let file = call(SYS_MMAP_FILE, fd, 2 * PAGE + 1, PROT_READ | PROT_WRITE);
+    assert!(!is_error(file));
+    release_fd(fd);
+    assert_eq!(path_call(SYS_REMOVE, path, 0), EBUSY);
+    // SAFETY: the mapping covers two full pages and a file byte on the third page.
+    unsafe {
+        let first = file as *mut u8;
+        assert_eq!(first.read_volatile(), b'A');
+        first.write_volatile(b'B');
+    }
+    assert_eq!(call(SYS_MUNMAP, file, 2 * PAGE, 0), 0);
+    // SAFETY: the last page is still mapped after removing the prefix.
+    unsafe {
+        let third = (file + 2 * PAGE) as *const u8;
+        assert_eq!(third.read_volatile(), b'Z');
+        assert_eq!(third.add(1).read_volatile(), 0);
+    }
+    assert_eq!(path_call(SYS_REMOVE, path, 0), EBUSY);
+    assert_eq!(call(SYS_MUNMAP, file + 2 * PAGE, PAGE, 0), 0);
+    let fd = path_call(SYS_OPEN, path, OPEN_READ);
+    assert!(!is_error(fd));
+    let mut buffer = [0];
+    assert_eq!(read(SYS_READ, fd, &mut buffer), 1);
+    assert_eq!(&buffer, b"A");
+    release_fd(fd);
+    assert_eq!(path_call(SYS_REMOVE, path, 0), 0);
+
+    let zero = path_call(SYS_OPEN, b"/dev/zero", OPEN_READ);
+    assert!(!is_error(zero));
+    assert_eq!(call(SYS_MMAP_FILE, zero, 1, PROT_READ), EINVAL);
+    release_fd(zero);
+
+    let object = call(SYS_SHM_CREATE, 2 * PAGE, 0, 0);
+    assert!(!is_error(object));
+    assert_eq!(
+        call(SYS_MMAP_SHARED, object, 0, PROT_READ | PROT_EXEC),
+        EINVAL
+    );
+    let first = call(SYS_MMAP_SHARED, object, 0, PROT_READ | PROT_WRITE);
+    let alias = call(SYS_MMAP_SHARED, object, 0, PROT_READ | PROT_WRITE);
+    assert!(!is_error(first) && !is_error(alias));
+    assert_ne!(first, alias);
+    assert_eq!(
+        call(SYS_MPROTECT, alias, PAGE, PROT_READ | PROT_EXEC),
+        EINVAL
+    );
+    release_fd(object);
+
+    // SAFETY: both user mappings refer to the first read-write page of the object.
+    unsafe {
+        (first as *mut u8).write_volatile(17);
+        assert_eq!((alias as *const u8).read_volatile(), 17);
+    }
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        // SAFETY: fork preserves the shared aliases, including pages that have not faulted yet.
+        unsafe {
+            (first as *mut u8).write_volatile(27);
+            ((alias + PAGE) as *mut u8).write_volatile(43);
+        }
+        exit(0);
+    }
+    assert_eq!(wait_status(child), 0);
+    assert_eq!(call(SYS_MPROTECT, first, 2 * PAGE, PROT_READ), 0);
+    assert_eq!(call(SYS_MUNMAP, alias, 2 * PAGE, 0), 0);
+    // SAFETY: the first mapping remains readable after closing the FD and the alias.
+    unsafe {
+        assert_eq!((first as *const u8).read_volatile(), 27);
+        assert_eq!(((first + PAGE) as *const u8).read_volatile(), 43);
+    }
+    assert_eq!(call(SYS_MUNMAP, first, 2 * PAGE, 0), 0);
+    print(b"GENERIC UAPI: file-backed and shared memory verified\n");
 }
 
 fn wait_status(child: u64) -> u64 {

@@ -90,6 +90,9 @@ impl fmt::Display for VfsError {
 /// inode-like object identities and directory child names.
 pub trait FileSystem: Send {
     fn name(&self) -> &'static str;
+    fn supports_file_mapping(&self) -> bool {
+        false
+    }
     fn root_inode(&self) -> Inode;
     fn metadata(&self, inode: Inode) -> Result<Metadata, VfsError>;
     fn lookup(&self, parent: Inode, name: &str) -> Result<Inode, VfsError>;
@@ -199,6 +202,22 @@ impl Vfs {
             .ok_or(VfsError::NotFound)?
             .filesystem
             .metadata(node.inode)
+    }
+
+    pub fn file_mapping_length(&self, node: OpenNode) -> Result<u64, VfsError> {
+        let filesystem = &self
+            .mounts
+            .get(node.mount)
+            .ok_or(VfsError::NotFound)?
+            .filesystem;
+        if !filesystem.supports_file_mapping() {
+            return Err(VfsError::InvalidPath);
+        }
+        let metadata = filesystem.metadata(node.inode)?;
+        if metadata.kind != NodeKind::File {
+            return Err(VfsError::IsDirectory);
+        }
+        Ok(metadata.len)
     }
 
     pub fn node_entries(&self, node: OpenNode) -> Result<Vec<DirEntry>, VfsError> {
@@ -508,6 +527,10 @@ impl Default for RamFs {
 impl FileSystem for RamFs {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn supports_file_mapping(&self) -> bool {
+        true
     }
 
     fn root_inode(&self) -> Inode {

@@ -32,6 +32,9 @@ pub const SYS_PIPE: u64 = 25;
 pub const SYS_KILL: u64 = 26;
 pub const SYS_EXEC: u64 = 27;
 pub const SYS_FORK: u64 = 28;
+pub const SYS_MMAP_FILE: u64 = 29;
+pub const SYS_SHM_CREATE: u64 = 30;
+pub const SYS_MMAP_SHARED: u64 = 31;
 
 pub const SIGKILL: u64 = 9;
 pub const SIGTERM: u64 = 15;

@@ -336,6 +336,27 @@ pub fn unmap_process_page(offset: u64, address_space: AddressSpace, address: u64
     frame.start_address().as_u64()
 }
 
+pub fn map_shared_process_page<const N: usize>(
+    offset: u64,
+    pmm: &mut PhysicalMemory<N>,
+    address_space: AddressSpace,
+    address: u64,
+    physical: u64,
+    protection: kernel_core::vm::Protection,
+) -> Result<(), &'static str> {
+    // SAFETY: VM supplies a private root, a fresh virtual address and an owned frame.
+    let mut mapper =
+        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset))? };
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+    let frame = PhysFrame::containing_address(PhysAddr::new(physical));
+    let mut allocator = PmmFrameAllocator::new(pmm);
+    // SAFETY: the shared object keeps the frame alive across every mapping.
+    unsafe { mapper.map_to(page, frame, process_page_flags(protection), &mut allocator) }
+        .map_err(|_| "failed to map shared user frame")?
+        .flush();
+    Ok(())
+}
+
 pub fn copy_and_replace_process_page<const N: usize>(
     offset: u64,
     pmm: &mut PhysicalMemory<N>,

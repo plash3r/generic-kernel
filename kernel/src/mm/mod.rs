@@ -1,4 +1,6 @@
+mod backing;
 pub mod heap;
+pub use backing::{FilePage, SharedMemory};
 
 pub use crate::arch::memory::AddressSpace;
 
@@ -184,7 +186,11 @@ pub fn runtime_diagnostics() -> Option<crate::arch::memory::RuntimeMemoryDiagnos
     ))
 }
 
-use kernel_core::vm::{Access, Map, Protection, VmError};
+use backing::{Backing, Source};
+use kernel_core::{
+    vfs::OpenNode,
+    vm::{Access, Map, Protection, VmError},
+};
 
 struct UserFrame(Option<u64>);
 
@@ -213,6 +219,7 @@ struct MappedPage {
     frame: Arc<UserFrame>,
     protection: Protection,
     copy_on_write: bool,
+    shared_mapping: bool,
 }
 
 impl MappedPage {
@@ -229,7 +236,7 @@ impl MappedPage {
 pub struct UserAddressSpace {
     root: kernel_core::page_tables::OwnedRoot,
     pages: alloc::vec::Vec<MappedPage>,
-    vm: Map,
+    vm: Map<Backing>,
 }
 
 impl UserAddressSpace {
@@ -261,12 +268,7 @@ impl UserAddressSpace {
         executable: bool,
         initial: &[u8],
     ) -> Result<(), &'static str> {
-        if self.pages.len() >= 16384 {
-            return Err("process physical page limit reached");
-        }
-        self.pages
-            .try_reserve(1)
-            .map_err(|_| "user frame tracking allocation failed")?;
+        self.reserve_page()?;
         let bits = 1 | (u64::from(writable) << 1) | (u64::from(executable) << 2);
         let protection = Protection::from_bits(bits).map_err(|_| "invalid user page protection")?;
         let mut frame =
@@ -293,8 +295,18 @@ impl UserAddressSpace {
             frame,
             protection,
             copy_on_write: false,
+            shared_mapping: false,
         });
         Ok(())
+    }
+
+    fn reserve_page(&mut self) -> Result<(), &'static str> {
+        if self.pages.len() >= 16384 {
+            return Err("process physical page limit reached");
+        }
+        self.pages
+            .try_reserve(1)
+            .map_err(|_| "user frame tracking allocation failed")
     }
 
     pub fn fork(&mut self) -> Result<Self, VmError> {
@@ -315,7 +327,7 @@ impl UserAddressSpace {
             root: root.physical,
         };
         for page in &mut self.pages {
-            if page.protection.allows(Access::Write) {
+            if !page.shared_mapping && page.protection.allows(Access::Write) {
                 page.copy_on_write = true;
                 page.apply_protection(offset, parent_root);
                 page.apply_protection(offset, child_root);
@@ -367,6 +379,62 @@ impl UserAddressSpace {
         self.vm.map(hint, length, Protection::from_bits(bits)?)
     }
 
+    pub fn mmap_file(&mut self, node: OpenNode, length: u64, bits: u64) -> Result<u64, VmError> {
+        let protection = Protection::from_bits(bits)?;
+        self.vm.map_backed(0, length, protection, |origin| {
+            Some(Backing {
+                origin,
+                source: Source::File { node, length },
+            })
+        })
+    }
+
+    pub fn mmap_shared(
+        &mut self,
+        object: Arc<SharedMemory>,
+        hint: u64,
+        bits: u64,
+    ) -> Result<u64, VmError> {
+        let protection = Protection::from_bits(bits)?;
+        if protection.allows(Access::Execute) {
+            return Err(VmError::Invalid);
+        }
+        self.vm
+            .map_backed(hint, object.length(), protection, |origin| {
+                Some(Backing {
+                    origin,
+                    source: Source::Shared(object),
+                })
+            })
+    }
+
+    pub fn maps_file(&self, node: OpenNode) -> bool {
+        self.vm.any_backing(
+            |backing| matches!(backing.source, Source::File { node: mapped, .. } if mapped == node),
+        )
+    }
+
+    pub fn file_page(&self, address: u64, access: Access) -> Result<Option<FilePage>, VmError> {
+        let protection = self.vm.protection(address).ok_or(VmError::Unmapped)?;
+        if !protection.allows(access) {
+            return Err(VmError::Invalid);
+        }
+        let base = address & !(PAGE_SIZE - 1);
+        let Some(Backing {
+            origin,
+            source: Source::File { node, length },
+        }) = self.vm.backing_at(base)
+        else {
+            return Ok(None);
+        };
+        let start = base - origin;
+        let end = (start + PAGE_SIZE).min(*length);
+        Ok(Some(FilePage {
+            node: *node,
+            range: start as usize..end as usize,
+        }))
+    }
+
     pub fn munmap(&mut self, address: u64, length: u64) -> Result<u64, VmError> {
         let released = self.vm.unmap(address, length)?;
         self.release_pages(released);
@@ -375,6 +443,13 @@ impl UserAddressSpace {
 
     pub fn mprotect(&mut self, address: u64, length: u64, bits: u64) -> Result<u64, VmError> {
         let protection = Protection::from_bits(bits)?;
+        if protection.allows(Access::Execute)
+            && self.vm.intersects_backing(address, length, |backing| {
+                matches!(backing.source, Source::Shared(_))
+            })?
+        {
+            return Err(VmError::Invalid);
+        }
         let range = self.vm.protect(address, length, protection)?;
         let offset = physical_memory_offset().expect("PMM is initialized");
         let root = self.handle();
@@ -384,8 +459,9 @@ impl UserAddressSpace {
             .filter(|page| range.contains(&page.address))
         {
             page.protection = protection;
-            page.copy_on_write =
-                protection.allows(Access::Write) && Arc::strong_count(&page.frame) > 1;
+            page.copy_on_write = !page.shared_mapping
+                && protection.allows(Access::Write)
+                && Arc::strong_count(&page.frame) > 1;
             page.apply_protection(offset, root);
         }
         Ok(0)
@@ -397,7 +473,12 @@ impl UserAddressSpace {
         Ok(address)
     }
 
-    pub fn resolve_demand_page(&mut self, address: u64, access: Access) -> Result<(), VmError> {
+    pub fn resolve_demand_page(
+        &mut self,
+        address: u64,
+        access: Access,
+        initial: &[u8],
+    ) -> Result<(), VmError> {
         let protection = self.vm.protection(address).ok_or(VmError::Unmapped)?;
         if !protection.allows(access) {
             return Err(VmError::Invalid);
@@ -406,13 +487,60 @@ impl UserAddressSpace {
         if self.pages.iter().any(|page| page.address == base) {
             return Err(VmError::Invalid);
         }
+        if let Some(Backing {
+            origin,
+            source: Source::Shared(object),
+        }) = self.vm.backing_at(base).cloned()
+        {
+            return self.map_shared_page(base, base - origin, protection, &object);
+        }
         self.map_page(
             base,
             protection.allows(Access::Write),
             protection.allows(Access::Execute),
-            &[],
+            initial,
         )
         .map_err(|_| VmError::NoSpace)
+    }
+
+    fn map_shared_page(
+        &mut self,
+        address: u64,
+        page_offset: u64,
+        protection: Protection,
+        object: &SharedMemory,
+    ) -> Result<(), VmError> {
+        let mut frames = object.frames.lock();
+        if let Some((_, frame)) = frames.iter().find(|(offset, _)| *offset == page_offset) {
+            self.reserve_page().map_err(|_| VmError::NoSpace)?;
+            let offset = physical_memory_offset().expect("PMM is initialized");
+            let mut memory = PHYSICAL_MEMORY.lock();
+            let pmm = memory.as_mut().expect("PMM is initialized");
+            crate::arch::memory::map_shared_process_page(
+                offset,
+                pmm,
+                self.handle(),
+                address,
+                frame.address(),
+                protection,
+            )
+            .map_err(|_| VmError::NoSpace)?;
+            self.pages.push(MappedPage {
+                address,
+                frame: Arc::clone(frame),
+                protection,
+                copy_on_write: false,
+                shared_mapping: true,
+            });
+        } else {
+            frames.try_reserve(1).map_err(|_| VmError::NoSpace)?;
+            self.map_page(address, protection.allows(Access::Write), false, &[])
+                .map_err(|_| VmError::NoSpace)?;
+            let page = self.pages.last_mut().expect("new mapping was tracked");
+            page.shared_mapping = true;
+            frames.push((page_offset, Arc::clone(&page.frame)));
+        }
+        Ok(())
     }
 
     fn release_pages(&mut self, released: core::ops::Range<u64>) {
