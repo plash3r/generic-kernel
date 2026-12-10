@@ -386,6 +386,15 @@ extern "C" fn generic_syscall_dispatch(
         }
         SYS_GET_ID => crate::process::get_id(arg0 != 0).unwrap_or_else(|error| error),
         SYS_SET_IDS => crate::process::change_ids(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_BRK => {
+            crate::process::with_vm(|space| match number {
+                SYS_MMAP => space.mmap(arg0, arg1, arg2),
+                SYS_MUNMAP => space.munmap(arg0, arg1),
+                SYS_MPROTECT => space.mprotect(arg0, arg1, arg2),
+                _ => space.brk(arg0),
+            })
+            .unwrap_or_else(|error| error)
+        }
         SYS_POWER => {
             if let Err(error) = crate::process::require_root() {
                 return error;

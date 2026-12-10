@@ -24,6 +24,15 @@ pub const SYS_REMOVE: u64 = 17;
 pub const SYS_GET_ID: u64 = 18;
 pub const SYS_SET_IDS: u64 = 19;
 pub const SYS_POWER: u64 = 20;
+pub const SYS_MMAP: u64 = 21;
+pub const SYS_MUNMAP: u64 = 22;
+pub const SYS_MPROTECT: u64 = 23;
+pub const SYS_BRK: u64 = 24;
+
+pub const PROT_NONE: u64 = 0;
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
 
 pub const OPEN_READ: u64 = 1;
 pub const OPEN_WRITE: u64 = 2;
@@ -45,3 +54,4 @@ pub const EMFILE: u64 = (-13i64) as u64;
 pub const EPERM: u64 = (-14i64) as u64;
 pub const EBUSY: u64 = (-15i64) as u64;
 pub const EROFS: u64 = (-16i64) as u64;
+pub const ENOMEM: u64 = (-17i64) as u64;

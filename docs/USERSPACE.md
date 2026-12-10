@@ -27,6 +27,13 @@ The emergency COM1 console handles init startup or exit failures. The debug
 image additionally provides the legacy framebuffer diagnostics as an init
 failure fallback.
 
+The native anonymous VM calls are `mmap(hint, length, prot)`,
+`munmap(address, length)`, `mprotect(address, length, prot)` and
+`brk(address)`. Anonymous ranges are populated with zeroed pages on demand.
+Unmapping returns their data frames to the physical allocator. W^X is enforced
+for both loaded ELF segments and anonymous ranges. File-backed memory,
+Copy-on-Write and shared mappings remain future work.
+
 File descriptors are dynamic and inherited by spawned children. Duplicates
 share an offset. An inode in use through a descriptor currently rejects
 unlink. UID/GID changes from root are supported, and device controls and

@@ -13,6 +13,7 @@ pub mod partition;
 pub mod physical;
 pub mod psf;
 pub mod vfs;
+pub mod vm;
 pub use physical::{PhysicalMemory, PhysicalMemoryError};
 
 pub const PAGE_SIZE: u64 = 4096;

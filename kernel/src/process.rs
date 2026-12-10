@@ -3,7 +3,11 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use generic_uapi::*;
 use kernel_core::vfs::{OpenNode, VfsError};
-use kernel_core::{elf::ElfImage, PAGE_SIZE};
+use kernel_core::{
+    elf::ElfImage,
+    vm::{self, Access, VmError},
+    PAGE_SIZE,
+};
 use spin::Mutex;
 
 const USER_STACK_TOP: u64 = 0x0000_0000_0400_0000;
@@ -161,8 +165,9 @@ fn run_process(pid: u64) {
             process.stack_top,
             process
                 .address_space
-                .take()
-                .expect("process owns its address space"),
+                .as_ref()
+                .expect("process owns its address space")
+                .handle(),
             process.name == "/bin/generic-gui",
         )
     };
@@ -172,24 +177,18 @@ fn run_process(pid: u64) {
             "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
             pid,
             entry,
-            process_space.handle().root
+            process_space.root
         );
     }
 
-    let exit = run_user(
-        pid,
-        entry,
-        stack_top,
-        kernel_space(),
-        process_space.handle(),
-    );
-    drop(process_space);
+    let exit = run_user(pid, entry, stack_top, kernel_space(), process_space);
 
     let mut processes = PROCESSES.lock();
     let process = processes
         .iter_mut()
         .find(|process| process.pid == pid)
         .expect("userspace process disappeared after exit");
+    process.address_space.take();
     process.state = ProcessState::Exited;
     process.exit = Some(exit);
     process.fds = Vec::new();
@@ -656,6 +655,22 @@ pub fn change_ids(uid: u64, gid: u64) -> Result<u64, u64> {
     })
 }
 
+pub fn resolve_demand_page(address: u64, access: Access) -> bool {
+    with_vm(|space| space.resolve_demand_page(address, access)).is_ok()
+}
+
+pub fn with_vm<T>(
+    operation: impl FnOnce(&mut crate::mm::UserAddressSpace) -> Result<T, VmError>,
+) -> Result<T, u64> {
+    with_current(|process| {
+        let space = process.address_space.as_mut().ok_or(EINVAL)?;
+        operation(space).map_err(|error| match error {
+            VmError::NoSpace | VmError::Unmapped => ENOMEM,
+            VmError::Invalid => EINVAL,
+        })
+    })
+}
+
 pub fn require_root() -> Result<(), u64> {
     if get_id(false)? != 0 {
         return Err(EPERM);
@@ -692,6 +707,10 @@ fn load_image(
             .ok_or("ELF segment address overflow")?;
         if segment_end > USER_LIMIT {
             return Err("ELF segment ends outside userspace");
+        }
+
+        if segment.virtual_address < vm::MAP_END && segment_end > vm::HEAP_BASE {
+            return Err("ELF overlaps reserved dynamic memory");
         }
 
         let page_start = segment.virtual_address & !(PAGE_SIZE - 1);

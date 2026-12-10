@@ -323,6 +323,48 @@ pub fn map_user_page<const N: usize>(
     Ok(physical)
 }
 
+pub fn unmap_process_page(offset: u64, address_space: AddressSpace, address: u64) -> u64 {
+    // SAFETY: VM only supplies page addresses that it mapped in this private address space.
+    let mut mapper =
+        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset)) }
+            .expect("process page table must be valid");
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+    let (frame, flush) = mapper
+        .unmap(page)
+        .expect("tracked user page must be mapped");
+    flush.flush();
+    frame.start_address().as_u64()
+}
+
+pub fn protect_process_page(
+    offset: u64,
+    address_space: AddressSpace,
+    address: u64,
+    protection: kernel_core::vm::Protection,
+) {
+    use kernel_core::vm::Access;
+
+    let mut flags = PageTableFlags::PRESENT;
+    if protection.allows(Access::Read) {
+        flags |= PageTableFlags::USER_ACCESSIBLE;
+    }
+    if protection.allows(Access::Write) {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if !protection.allows(Access::Execute) {
+        flags |= PageTableFlags::NO_EXECUTE;
+    }
+
+    // SAFETY: VM only updates its own mapped anonymous pages, with W^X checked.
+    let mut mapper =
+        unsafe { offset_page_table_for_root(address_space.root, VirtAddr::new(offset)) }
+            .expect("process page table must be valid");
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(address));
+    unsafe { mapper.update_flags(page, flags) }
+        .expect("tracked user page must be mapped")
+        .flush();
+}
+
 pub fn user_range_accessible(
     physical_memory_offset: u64,
     address: u64,

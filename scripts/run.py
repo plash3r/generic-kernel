@@ -308,6 +308,8 @@ if b"GENERIC UAPI: descriptors and credentials verified" not in output:
     sys.exit(f"descriptor and credentials smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: virtual filesystems verified" not in output:
     sys.exit(f"virtual filesystems smoke FAILED; see build/{log_name}")
+if b"GENERIC UAPI: demand paging and VMA permissions verified" not in output:
+    sys.exit(f"virtual memory smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:
