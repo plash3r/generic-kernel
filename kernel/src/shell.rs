@@ -270,8 +270,12 @@ fn kernel_status(console: &mut Console<'_>) {
     let scheduler = crate::sched::stats();
     let _ = writeln!(
         console,
-        "Tasks: {} total, {} running, {} sleeping, {} switches",
-        scheduler.total, scheduler.running, scheduler.sleeping, scheduler.context_switches
+        "Tasks: {} total, {} running, {} sleeping, {} waiting, {} switches",
+        scheduler.total,
+        scheduler.running,
+        scheduler.sleeping,
+        scheduler.waiting,
+        scheduler.context_switches
     );
     let processes = crate::process::diagnostics();
     let _ = writeln!(
@@ -745,6 +749,7 @@ fn tasks(console: &mut Console<'_>) {
             crate::sched::TaskState::Running => "running",
             crate::sched::TaskState::Ready => "ready",
             crate::sched::TaskState::Sleeping => "sleeping",
+            crate::sched::TaskState::Waiting => "waiting",
             crate::sched::TaskState::Exited => "exited",
         };
         match task.wake_tick {

@@ -9,8 +9,10 @@ const PAUSE_SENTINEL: i64 = -8;
 const EXEC_SENTINEL: i64 = -19;
 const FORK_SENTINEL: i64 = -20;
 const SIGRETURN_SENTINEL: i64 = -21;
+const WAIT_SENTINEL: i64 = -22;
 const RAX_SLOT: usize = 14;
 const RDI_SLOT: usize = 9;
+const RDX_SLOT: usize = 11;
 
 static LAST_CPL: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +46,12 @@ impl Exit {
 pub enum Execution {
     Exited(Exit),
     ReplaceImage,
+}
+
+pub enum Suspension {
+    Tick,
+    Pause,
+    Wait(crate::sched::WaitKey),
 }
 
 #[derive(Clone)]
@@ -170,6 +178,8 @@ generic_int80_entry:
     je .Lgeneric_user_fork
     cmp rax, {sigreturn_sentinel}
     je .Lgeneric_user_sigreturn
+    cmp rax, {wait_sentinel}
+    je .Lgeneric_user_wait
 
     mov [rsp + {rax_offset}], rax
 
@@ -195,6 +205,10 @@ generic_int80_entry:
     mov byte ptr [rip + GENERIC_USER_EVENT], 3
     xor eax, eax
     jmp .Lgeneric_return_to_kernel
+
+.Lgeneric_user_wait:
+    mov byte ptr [rip + GENERIC_USER_EVENT], 6
+    jmp .Lgeneric_save_context
 
 .Lgeneric_user_sigreturn:
     mov byte ptr [rip + GENERIC_USER_EVENT], 5
@@ -241,6 +255,7 @@ generic_abort_user:
     exec_sentinel = const EXEC_SENTINEL,
     fork_sentinel = const FORK_SENTINEL,
     sigreturn_sentinel = const SIGRETURN_SENTINEL,
+    wait_sentinel = const WAIT_SENTINEL,
     rax_offset = const RAX_SLOT * core::mem::size_of::<u64>(),
     fx_offset = const core::mem::offset_of!(UserContext, fx_state),
     frame_words = const core::mem::size_of::<TrapFrame>() / 8,
@@ -295,7 +310,7 @@ pub fn enter(
     user_rip: u64,
     user_rsp: u64,
     saved_context: Option<alloc::boxed::Box<UserContext>>,
-    mut on_suspend: impl FnMut(bool),
+    mut on_suspend: impl FnMut(Suspension),
 ) -> Execution {
     let mut context = match saved_context {
         Some(saved) => *saved,
@@ -374,7 +389,27 @@ pub fn enter(
             }
             continue;
         }
-        on_suspend(kind == 2);
+        if kind == 6 {
+            let registers = &context.frame.registers;
+            if let Some(key) = crate::process::syscall_wait_key(
+                registers[RAX_SLOT],
+                registers[RDI_SLOT],
+                registers[RDX_SLOT],
+            ) {
+                // INT imm8 is two bytes. Retry with the original arguments on wake,
+                // revalidating userspace buffers and the state of the resource.
+                context.frame.rip -= 2;
+                on_suspend(Suspension::Wait(key));
+            } else {
+                context.set_return_value(generic_uapi::EBADF);
+            }
+            continue;
+        }
+        on_suspend(if kind == 2 {
+            Suspension::Pause
+        } else {
+            Suspension::Tick
+        });
     };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
@@ -423,5 +458,6 @@ extern "C" fn generic_syscall_dispatch(
         Outcome::ReplaceImage => EXEC_SENTINEL as u64,
         Outcome::Fork => FORK_SENTINEL as u64,
         Outcome::SignalReturn => SIGRETURN_SENTINEL as u64,
+        Outcome::Wait => WAIT_SENTINEL as u64,
     }
 }

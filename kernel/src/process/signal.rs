@@ -69,10 +69,13 @@ impl SignalState {
         self.handler = None;
     }
 
-    pub fn send(&mut self, signal: u64) {
-        if signal != 0 && !matches!(self.actions[signal as usize], Action::Ignore) {
-            self.pending |= bit(signal);
+    pub fn send(&mut self, signal: u64) -> bool {
+        if signal == 0 || matches!(self.actions[signal as usize], Action::Ignore) {
+            return false;
         }
+        let bit = bit(signal);
+        self.pending |= bit;
+        self.mask & bit == 0
     }
 
     pub fn set_action(&mut self, signal: u64, entry: u64, restorer: u64) -> Result<u64, u64> {

@@ -31,13 +31,11 @@ fn wait_for_service(image: &[u8]) -> Option<u64> {
     }
     loop {
         let mut status = 0u64;
-        let child = call(SYS_WAIT, 0, &mut status as *mut u64 as u64, 0);
+        let child = call(SYS_WAIT, 0, &mut status as *mut u64 as u64, WAIT_BLOCKING);
         if child == service {
             return Some(status);
         }
-        if child == EAGAIN {
-            pause();
-        } else if is_error(child) {
+        if is_error(child) {
             return None;
         }
     }

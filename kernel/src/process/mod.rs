@@ -1,4 +1,4 @@
-use crate::arch::user::{Execution, Exit, UserContext};
+use crate::arch::user::{Execution, Exit, Suspension, UserContext};
 use crate::security::Credentials;
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,6 +58,8 @@ struct Process {
     signals: SignalState,
     pending_image: Option<Program>,
     saved_context: Option<Box<UserContext>>,
+    task_id: Option<crate::sched::TaskId>,
+    child_events: crate::sched::WaitKey,
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +159,7 @@ pub fn init_probe() {
 }
 
 fn run_process(pid: u64) {
+    let task_id = crate::sched::current_task_id();
     let exit = loop {
         let (entry, stack_top, process_space, is_gui, saved_context) = {
             let mut processes = PROCESSES.lock();
@@ -165,6 +168,7 @@ fn run_process(pid: u64) {
                 .find(|process| process.pid == pid)
                 .expect("scheduled userspace process disappeared");
             process.state = ProcessState::Running;
+            process.task_id = Some(task_id);
             (
                 process.entry,
                 process.stack_top,
@@ -218,11 +222,31 @@ fn run_process(pid: u64) {
     process.saved_context.take();
     process.signals = SignalState::default();
     process.state = ProcessState::Exited;
+    process.task_id = None;
     process.exit = Some(exit);
     process.fds = Vec::new();
+    let parent = process.parent;
     let adoptive_parent = if pid == 1 { 0 } else { 1 };
+    let mut adopted_exited_child = false;
     for child in processes.iter_mut().filter(|process| process.parent == pid) {
         child.parent = adoptive_parent;
+        adopted_exited_child |= child.exit.is_some();
+    }
+    let parent_events = processes
+        .iter()
+        .find(|process| process.pid == parent)
+        .map(|process| process.child_events);
+    let adoptive_events = if adopted_exited_child {
+        processes
+            .iter()
+            .find(|process| process.pid == adoptive_parent)
+            .map(|process| process.child_events)
+    } else {
+        None
+    };
+    drop(processes);
+    for queue in [parent_events, adoptive_events].into_iter().flatten() {
+        crate::sched::wake_waiters(queue);
     }
     LAST_EXIT.store(exit.status(), Ordering::SeqCst);
 }
@@ -294,6 +318,8 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
             signals,
             pending_image: None,
             saved_context: Some(saved_context),
+            task_id: None,
+            child_events: crate::sched::WaitKey::new(),
         };
         processes.push(child);
         pid
@@ -480,6 +506,8 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         signals: SignalState::default(),
         pending_image: None,
         saved_context: None,
+        task_id: None,
+        child_events: crate::sched::WaitKey::new(),
     });
     Ok(pid)
 }
@@ -514,12 +542,12 @@ fn run_user(
 
     let kernel = kernel_space();
     activate(pid, user);
-    let exit = crate::arch::user::enter(entry, stack_top, saved_context, |requested| {
+    let exit = crate::arch::user::enter(entry, stack_top, saved_context, |reason| {
         activate(0, kernel);
-        if requested {
-            crate::sched::sleep_ticks(1);
-        } else {
-            crate::sched::checkpoint();
+        match reason {
+            Suspension::Tick => crate::sched::checkpoint(),
+            Suspension::Pause => crate::sched::sleep_ticks(1),
+            Suspension::Wait(key) => crate::sched::wait(key),
         }
         activate(pid, user);
     });
@@ -743,8 +771,11 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
     }
 }
 
-pub fn pipe() -> Result<[u64; 2], u64> {
-    let (reader, writer) = crate::ipc::pipe::Endpoint::pair()?;
+pub fn pipe(flags: u64) -> Result<[u64; 2], u64> {
+    if flags & !PIPE_BLOCKING != 0 {
+        return Err(EINVAL);
+    }
+    let (reader, writer) = crate::ipc::pipe::Endpoint::pair(flags & PIPE_BLOCKING != 0)?;
     with_current(|process| {
         let read_fd = insert_fd(process, FdKind::PipeReader(reader))?;
         match insert_fd(process, FdKind::PipeWriter(writer)) {
@@ -755,6 +786,17 @@ pub fn pipe() -> Result<[u64; 2], u64> {
             }
         }
     })
+}
+
+pub fn syscall_wait_key(number: u64, arg0: u64, arg2: u64) -> Option<crate::sched::WaitKey> {
+    match number {
+        SYS_READ | SYS_WRITE => match descriptor(arg0).ok()? {
+            FdKind::PipeReader(endpoint) | FdKind::PipeWriter(endpoint) => endpoint.wait_key(),
+            _ => None,
+        },
+        SYS_WAIT if arg2 == WAIT_BLOCKING => with_current(|process| Ok(process.child_events)).ok(),
+        _ => None,
+    }
 }
 
 pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
@@ -769,7 +811,14 @@ pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
         .find(|process| process.pid == pid && process.exit.is_none())
         .ok_or(ENOENT)?;
     credentials.check_signal(target.credentials, sender, pid, signal)?;
-    target.signals.send(signal);
+    let deliverable = target.signals.send(signal);
+    let task = target.task_id;
+    drop(processes);
+    if deliverable {
+        if let Some(task) = task {
+            crate::sched::interrupt_wait(task);
+        }
+    }
     Ok(0)
 }
 

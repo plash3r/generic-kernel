@@ -11,8 +11,9 @@ The additional calls support serial and file reads, spawning or replacing the pr
 path, waiting for a child, pausing until a scheduler tick, file
 descriptors, basic filesystem operations, UID/GID and power controls. Pointer
 ranges are validated against the current address space. The native wait call
-reaps a child after copying its status successfully, and PID 0 selects any
-child of the caller.
+reaps a child after copying its status successfully, and target PID 0 selects
+any child of the caller. `WAIT_BLOCKING` parks the task in the child's exit
+queue instead of returning `EAGAIN`. PID 1 uses this mode to reap services.
 
 Each scheduled process owns a private CR3 and user mappings. Timer
 interrupts save general registers, the hardware frame and x87/SSE state.
@@ -53,8 +54,10 @@ writes performed by kernel copyout. The child can be collected with
 
 File descriptors are dynamic and inherited by spawned children. Duplicates
 share an offset. An inode in use through a descriptor currently rejects
-unlink. Anonymous pipes share data across inherited descriptors and report
-`EAGAIN` for operations that would block. `SIGKILL` and default termination
+unlink. Anonymous pipes share data across inherited descriptors. Passing
+`PIPE_BLOCKING` to `pipe` suspends reads on an empty pipe and writes on a full
+pipe until progress is possible. Flags zero preserve nonblocking `EAGAIN`.
+Closing an endpoint or sending a deliverable signal wakes its waiters. `SIGKILL` and default termination
 for `SIGTERM` are delivered at safe scheduling boundaries. `sigaction`
 supports custom handlers or ignore for `SIGTERM`, `SIGUSR1` and `SIGUSR2`.
 `sigmask` operates on bits numbered from signal minus one. `SIGKILL` remains

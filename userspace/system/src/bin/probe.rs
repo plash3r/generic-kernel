@@ -67,6 +67,7 @@ extern "C" fn generic_main() -> ! {
 
     verify_ipc();
     verify_signals();
+    verify_blocking_pipes();
     verify_storage();
 
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
@@ -278,15 +279,8 @@ fn verify_backed_vm() {
 fn wait_status(child: u64) -> u64 {
     let mut status = 0u64;
     let address = &mut status as *mut u64 as u64;
-    loop {
-        match call(SYS_WAIT, child, address, 0) {
-            EAGAIN => pause(),
-            pid => {
-                assert_eq!(pid, child);
-                return status;
-            }
-        }
-    }
+    assert_eq!(call(SYS_WAIT, child, address, WAIT_BLOCKING), child);
+    status
 }
 
 fn verify_ipc() {
@@ -323,6 +317,74 @@ fn verify_ipc() {
     );
     assert_eq!(call(SYS_KILL, 1, SIGKILL, 0), ENOENT);
     print(b"GENERIC UAPI: pipe and termination signal verified\n");
+}
+
+fn verify_blocking_pipes() {
+    let [reader, writer] = blocking_pipe();
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        release_fd(writer);
+        let mut bytes = [0; 5];
+        assert_eq!(read(SYS_READ, reader, &mut bytes), 5);
+        assert_eq!(&bytes, b"ready");
+        assert_eq!(read(SYS_READ, reader, &mut bytes), 0);
+        exit(0);
+    }
+    release_fd(reader);
+    pause();
+    let mut status = 0u64;
+    assert_eq!(
+        call(SYS_WAIT, child, &mut status as *mut u64 as u64, 0),
+        EAGAIN
+    );
+    assert_eq!(write(writer, b"ready"), 5);
+    pause();
+    release_fd(writer);
+    assert_eq!(wait_status(child), 0);
+
+    let [reader, writer] = blocking_pipe();
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        release_fd(reader);
+        assert_eq!(write(writer, &[0xA5; 4096]), 4096);
+        assert_eq!(write(writer, b"extra"), 5);
+        exit(0);
+    }
+    release_fd(writer);
+    pause();
+    let mut buffer = [0; 4096];
+    assert_eq!(read(SYS_READ, reader, &mut buffer[..5]), 5);
+    assert_eq!(&buffer[..5], &[0xA5; 5]);
+    assert_eq!(wait_status(child), 0);
+    assert_eq!(read(SYS_READ, reader, &mut buffer), 4096);
+    assert_eq!(&buffer[4091..], b"extra");
+    release_fd(reader);
+
+    let [reader, writer] = blocking_pipe();
+    let child = call(SYS_FORK, 0, 0, 0);
+    assert!(!is_error(child));
+    if child == 0 {
+        release_fd(writer);
+        let _ = read(SYS_READ, reader, &mut [0]);
+        exit(1);
+    }
+    release_fd(reader);
+    pause();
+    assert_eq!(call(SYS_KILL, child, SIGTERM, 0), 0);
+    assert_eq!(wait_status(child), 128 + SIGTERM);
+    release_fd(writer);
+    print(b"GENERIC UAPI: blocking pipe wakeups verified\n");
+}
+
+fn blocking_pipe() -> [u64; 2] {
+    let mut pipe = [0u64; 2];
+    assert_eq!(
+        call(SYS_PIPE, pipe.as_mut_ptr() as u64, PIPE_BLOCKING, 0),
+        0
+    );
+    pipe
 }
 
 fn verify_signals() {

@@ -12,6 +12,7 @@ const QUANTUM_TICKS: u64 = 5;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static RESCHEDULE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+static NEXT_WAIT_KEY: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(
     r#"
@@ -45,6 +46,16 @@ unsafe extern "C" {
 }
 
 pub type TaskId = u64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaitKey(u64);
+
+impl WaitKey {
+    pub fn new() -> Self {
+        Self(NEXT_WAIT_KEY.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 enum TaskEntry {
     Kernel(fn()),
     Process(fn(u64), u64),
@@ -55,6 +66,7 @@ pub enum TaskState {
     Running,
     Ready,
     Sleeping,
+    Waiting,
     Exited,
 }
 
@@ -63,6 +75,7 @@ enum InternalState {
     Running,
     Ready,
     Sleeping(u64),
+    Waiting(WaitKey),
     Exited,
 }
 
@@ -89,6 +102,7 @@ pub struct SchedulerStats {
     pub running: usize,
     pub ready: usize,
     pub sleeping: usize,
+    pub waiting: usize,
     pub exited: usize,
     pub context_switches: u64,
     pub heartbeat: u64,
@@ -318,6 +332,75 @@ pub fn sleep_ticks(ticks: u64) {
     reap_exited();
 }
 
+pub fn current_task_id() -> TaskId {
+    let scheduler = SCHEDULER.lock();
+    scheduler.tasks[scheduler.current].id
+}
+
+pub fn wake_waiters(key: WaitKey) {
+    wake_waiting(|_, waiting| waiting == key);
+}
+
+pub fn interrupt_wait(task: TaskId) {
+    wake_waiting(|id, _| id == task);
+}
+
+fn wake_waiting(matches: impl Fn(TaskId, WaitKey) -> bool) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        for task in &mut SCHEDULER.lock().tasks {
+            if let InternalState::Waiting(key) = task.state {
+                if matches(task.id, key) {
+                    task.state = InternalState::Ready;
+                }
+            }
+        }
+    });
+}
+
+pub fn wait(key: WaitKey) {
+    use x86_64::instructions::interrupts;
+
+    let interrupts_enabled = interrupts::are_enabled();
+    interrupts::disable();
+    {
+        let mut scheduler = SCHEDULER.lock();
+        let current = scheduler.current;
+        scheduler.tasks[current].state = InternalState::Waiting(key);
+    }
+
+    let switch = loop {
+        {
+            let mut scheduler = SCHEDULER.lock();
+            scheduler.wake_sleepers(crate::arch::timer::ticks());
+            let current = scheduler.current;
+            if matches!(scheduler.tasks[current].state, InternalState::Ready) {
+                scheduler.tasks[current].state = InternalState::Running;
+                break None;
+            }
+
+            if let Some(next) = scheduler.next_ready() {
+                scheduler.tasks[next].state = InternalState::Running;
+                scheduler.current = next;
+                scheduler.context_switches = scheduler.context_switches.saturating_add(1);
+                let new_rsp = scheduler.tasks[next].rsp;
+                let old_rsp = &mut scheduler.tasks[current].rsp as *mut u64;
+                break Some(Switch { old_rsp, new_rsp });
+            }
+        }
+        interrupts::enable_and_hlt();
+        interrupts::disable();
+    };
+
+    if interrupts_enabled {
+        interrupts::enable();
+    }
+    if let Some(switch) = switch {
+        // SAFETY: both tasks retain their stacks until after the context switch.
+        unsafe { generic_context_switch(switch.old_rsp, switch.new_rsp) };
+        reap_exited();
+    }
+}
+
 fn reap_exited() {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut scheduler = SCHEDULER.lock();
@@ -353,6 +436,7 @@ pub fn stats() -> SchedulerStats {
                 InternalState::Running => stats.running += 1,
                 InternalState::Ready => stats.ready += 1,
                 InternalState::Sleeping(_) => stats.sleeping += 1,
+                InternalState::Waiting(_) => stats.waiting += 1,
                 InternalState::Exited => stats.exited += 1,
             }
         }
@@ -375,6 +459,7 @@ pub fn tasks() -> Vec<TaskInfo> {
                     InternalState::Running => (TaskState::Running, None),
                     InternalState::Ready => (TaskState::Ready, None),
                     InternalState::Sleeping(tick) => (TaskState::Sleeping, Some(tick)),
+                    InternalState::Waiting(_) => (TaskState::Waiting, None),
                     InternalState::Exited => (TaskState::Exited, None),
                 };
                 TaskInfo {

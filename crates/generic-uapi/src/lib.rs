@@ -54,6 +54,9 @@ pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
 
+pub const PIPE_BLOCKING: u64 = 1;
+pub const WAIT_BLOCKING: u64 = 1;
+
 pub const OPEN_READ: u64 = 1;
 pub const OPEN_WRITE: u64 = 2;
 pub const OPEN_CREATE: u64 = 4;

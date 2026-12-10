@@ -10,6 +10,7 @@ pub enum Outcome {
     ReplaceImage,
     Fork,
     SignalReturn,
+    Wait,
 }
 
 pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
@@ -22,7 +23,14 @@ pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
             Ok(()) => Outcome::ReplaceImage,
             Err(error) => Outcome::Return(error),
         },
-        _ => Outcome::Return(dispatch_value(number, arg0, arg1, arg2)),
+        _ => {
+            let value = dispatch_value(number, arg0, arg1, arg2);
+            if value == EAGAIN && crate::process::syscall_wait_key(number, arg0, arg2).is_some() {
+                Outcome::Wait
+            } else {
+                Outcome::Return(value)
+            }
+        }
     }
 }
 
@@ -120,7 +128,7 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             if crate::mm::validate_user_range(arg0, 16, true).is_err() {
                 return EFAULT;
             }
-            let [reader, writer] = match crate::process::pipe() {
+            let [reader, writer] = match crate::process::pipe(arg1) {
                 Ok(pair) => pair,
                 Err(error) => return error,
             };
@@ -155,6 +163,9 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             Err(error) => error,
         },
         SYS_WAIT => {
+            if arg2 & !WAIT_BLOCKING != 0 {
+                return EINVAL;
+            }
             let Ok(parent) = crate::process::current_pid() else {
                 return ECHILD;
             };
