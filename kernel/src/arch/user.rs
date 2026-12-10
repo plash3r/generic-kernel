@@ -8,7 +8,9 @@ const EXIT_SENTINEL: i64 = -1;
 const PAUSE_SENTINEL: i64 = -8;
 const EXEC_SENTINEL: i64 = -19;
 const FORK_SENTINEL: i64 = -20;
+const SIGRETURN_SENTINEL: i64 = -21;
 const RAX_SLOT: usize = 14;
+const RDI_SLOT: usize = 9;
 
 static LAST_CPL: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +67,24 @@ pub struct UserContext {
 impl UserContext {
     pub fn set_return_value(&mut self, value: u64) {
         self.frame.registers[RAX_SLOT] = value;
+    }
+
+    fn enter_signal(&mut self, signal: u8, entry: u64, restorer: u64) -> Result<(), &'static str> {
+        // Preserve the red zone and give the handler a normal SysV call stack.
+        let below_red_zone = self
+            .frame
+            .rsp
+            .checked_sub(128)
+            .ok_or("invalid signal stack")?;
+        let rsp = (below_red_zone & !15)
+            .checked_sub(8)
+            .ok_or("invalid signal stack")?;
+        crate::mm::copy_to_user(rsp, &restorer.to_le_bytes(), 8)?;
+        self.frame.registers[RDI_SLOT] = u64::from(signal);
+        self.frame.rip = entry;
+        self.frame.rsp = rsp;
+        self.frame.rflags &= !((1 << 8) | (1 << 10)); // TF and DF
+        Ok(())
     }
 }
 
@@ -148,6 +168,8 @@ generic_int80_entry:
     je .Lgeneric_user_exec
     cmp rax, {fork_sentinel}
     je .Lgeneric_user_fork
+    cmp rax, {sigreturn_sentinel}
+    je .Lgeneric_user_sigreturn
 
     mov [rsp + {rax_offset}], rax
 
@@ -173,6 +195,10 @@ generic_int80_entry:
     mov byte ptr [rip + GENERIC_USER_EVENT], 3
     xor eax, eax
     jmp .Lgeneric_return_to_kernel
+
+.Lgeneric_user_sigreturn:
+    mov byte ptr [rip + GENERIC_USER_EVENT], 5
+    jmp .Lgeneric_save_context
 
 .Lgeneric_user_fork:
     mov byte ptr [rip + GENERIC_USER_EVENT], 4
@@ -214,6 +240,7 @@ generic_abort_user:
     pause_sentinel = const PAUSE_SENTINEL,
     exec_sentinel = const EXEC_SENTINEL,
     fork_sentinel = const FORK_SENTINEL,
+    sigreturn_sentinel = const SIGRETURN_SENTINEL,
     rax_offset = const RAX_SLOT * core::mem::size_of::<u64>(),
     fx_offset = const core::mem::offset_of!(UserContext, fx_state),
     frame_words = const core::mem::size_of::<TrapFrame>() / 8,
@@ -268,7 +295,7 @@ pub fn enter(
     user_rip: u64,
     user_rsp: u64,
     saved_context: Option<alloc::boxed::Box<UserContext>>,
-    mut on_suspend: impl FnMut(bool) -> Option<u8>,
+    mut on_suspend: impl FnMut(bool),
 ) -> Execution {
     let mut context = match saved_context {
         Some(saved) => *saved,
@@ -292,6 +319,24 @@ pub fn enter(
     };
 
     let status = loop {
+        use crate::process::{self, Delivery};
+        match process::poll_signal() {
+            Some(Delivery::Terminate(signal)) => return signal_exit(Exit::Signal(signal)),
+            Some(Delivery::Handler {
+                signal,
+                entry,
+                restorer,
+            }) => {
+                if process::save_signal_context(&context, signal).is_err() {
+                    return signal_exit(Exit::Signal(signal));
+                }
+                if context.enter_signal(signal, entry, restorer).is_err() {
+                    return signal_exit(Exit::Fault(Fault::MemoryAccess));
+                }
+            }
+            None => {}
+        }
+
         let event = x86_64::instructions::interrupts::without_interrupts(|| {
             LAST_CPL.store(0, Ordering::SeqCst);
             LAST_FAULT.store(0, Ordering::SeqCst);
@@ -322,11 +367,14 @@ pub fn enter(
             context.set_return_value(result);
             continue;
         }
-        if let Some(signal) = on_suspend(kind == 2) {
-            let exit = Exit::Signal(signal);
-            LAST_EXIT.store(exit.status(), Ordering::SeqCst);
-            return Execution::Exited(exit);
+        if kind == 5 {
+            match crate::process::finish_signal_handler() {
+                Some(saved) => context = *saved,
+                None => context.set_return_value(generic_uapi::EINVAL),
+            }
+            continue;
         }
+        on_suspend(kind == 2);
     };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
@@ -338,6 +386,11 @@ pub fn enter(
         11 => Exit::Fault(Fault::MemoryAccess),
         _ => unreachable!("invalid fault classification"),
     })
+}
+
+fn signal_exit(exit: Exit) -> Execution {
+    LAST_EXIT.store(exit.status(), Ordering::SeqCst);
+    Execution::Exited(exit)
 }
 
 pub fn abort_on_fault(fault: Fault) -> ! {
@@ -369,5 +422,6 @@ extern "C" fn generic_syscall_dispatch(
         Outcome::Pause => PAUSE_SENTINEL as u64,
         Outcome::ReplaceImage => EXEC_SENTINEL as u64,
         Outcome::Fork => FORK_SENTINEL as u64,
+        Outcome::SignalReturn => SIGRETURN_SENTINEL as u64,
     }
 }

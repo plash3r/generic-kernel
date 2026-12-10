@@ -11,6 +11,10 @@ use kernel_core::{
 };
 use spin::Mutex;
 
+mod signal;
+pub use signal::Delivery;
+use signal::SignalState;
+
 const USER_STACK_TOP: u64 = 0x0000_0000_0400_0000;
 const USER_LIMIT: u64 = 1u64 << 39;
 const MAX_PROCESSES: usize = 32;
@@ -51,7 +55,7 @@ struct Process {
     fds: Vec<Option<FdKind>>,
     credentials: Credentials,
     exit: Option<Exit>,
-    pending_signal: Option<u8>,
+    signals: SignalState,
     pending_image: Option<Program>,
     saved_context: Option<Box<UserContext>>,
 }
@@ -154,10 +158,6 @@ pub fn init_probe() {
 
 fn run_process(pid: u64) {
     let exit = loop {
-        if let Some(signal) = take_signal(pid) {
-            break Exit::Signal(signal);
-        }
-
         let (entry, stack_top, process_space, is_gui, saved_context) = {
             let mut processes = PROCESSES.lock();
             let process = processes
@@ -199,6 +199,7 @@ fn run_process(pid: u64) {
                     .pending_image
                     .take()
                     .expect("exec requires a loaded image");
+                process.signals.exec();
                 process.name = program.name;
                 process.entry = program.entry;
                 process.cr3 = program.address_space.handle().root;
@@ -215,6 +216,7 @@ fn run_process(pid: u64) {
         .expect("userspace process disappeared after exit");
     process.address_space.take();
     process.saved_context.take();
+    process.signals = SignalState::default();
     process.state = ProcessState::Exited;
     process.exit = Some(exit);
     process.fds = Vec::new();
@@ -269,6 +271,7 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
         let mut saved_context = Box::try_new(context.clone()).map_err(|_| ENOMEM)?;
         saved_context.set_return_value(0);
 
+        let signals = parent.signals.fork()?;
         let pid = next_pid().ok_or(EAGAIN)?;
         let space = parent
             .address_space
@@ -288,7 +291,7 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
             fds,
             credentials: parent.credentials,
             exit: None,
-            pending_signal: None,
+            signals,
             pending_image: None,
             saved_context: Some(saved_context),
         };
@@ -474,7 +477,7 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         fds,
         credentials,
         exit: None,
-        pending_signal: None,
+        signals: SignalState::default(),
         pending_image: None,
         saved_context: None,
     });
@@ -518,11 +521,7 @@ fn run_user(
         } else {
             crate::sched::checkpoint();
         }
-        let signal = take_signal(pid);
-        if signal.is_none() {
-            activate(pid, user);
-        }
-        signal
+        activate(pid, user);
     });
     activate(0, kernel);
     exit
@@ -759,7 +758,7 @@ pub fn pipe() -> Result<[u64; 2], u64> {
 }
 
 pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
-    if !matches!(signal, 0 | SIGKILL | SIGTERM) {
+    if signal != 0 && !SignalState::supports(signal) {
         return Err(EINVAL);
     }
     let sender = current_pid().map_err(|_| EPERM)?;
@@ -770,19 +769,32 @@ pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
         .find(|process| process.pid == pid && process.exit.is_none())
         .ok_or(ENOENT)?;
     credentials.check_signal(target.credentials, sender, pid, signal)?;
-    if signal != 0 && target.pending_signal != Some(SIGKILL as u8) {
-        target.pending_signal = Some(signal as u8);
-    }
+    target.signals.send(signal);
     Ok(0)
 }
 
-fn take_signal(pid: u64) -> Option<u8> {
-    PROCESSES
-        .lock()
-        .iter_mut()
-        .find(|process| process.pid == pid)?
-        .pending_signal
-        .take()
+pub fn set_signal_action(signal: u64, entry: u64, restorer: u64) -> Result<u64, u64> {
+    with_current(|process| process.signals.set_action(signal, entry, restorer))
+}
+
+pub fn set_signal_mask(operation: u64, mask: u64) -> Result<u64, u64> {
+    with_current(|process| process.signals.set_mask(operation, mask))
+}
+
+pub fn poll_signal() -> Option<Delivery> {
+    with_current(|process| Ok(process.signals.next()))
+        .ok()
+        .flatten()
+}
+
+pub fn save_signal_context(context: &UserContext, signal: u8) -> Result<(), u64> {
+    with_current(|process| process.signals.save_handler(context, signal))
+}
+
+pub fn finish_signal_handler() -> Option<Box<UserContext>> {
+    with_current(|process| Ok(process.signals.finish_handler()))
+        .ok()
+        .flatten()
 }
 
 pub fn node_is_open(node: OpenNode) -> bool {

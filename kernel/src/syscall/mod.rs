@@ -9,6 +9,7 @@ pub enum Outcome {
     Pause,
     ReplaceImage,
     Fork,
+    SignalReturn,
 }
 
 pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
@@ -16,6 +17,7 @@ pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
         SYS_EXIT => Outcome::Exit(arg0),
         SYS_PAUSE => Outcome::Pause,
         SYS_FORK => Outcome::Fork,
+        SYS_SIGRETURN => Outcome::SignalReturn,
         SYS_EXEC => match user_path(arg0, arg1).and_then(crate::process::queue_exec) {
             Ok(()) => Outcome::ReplaceImage,
             Err(error) => Outcome::Return(error),
@@ -133,6 +135,11 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             0
         }
         SYS_KILL => crate::process::send_signal(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_SIGACTION => {
+            crate::process::set_signal_action(arg0, arg1, arg2).unwrap_or_else(|error| error)
+        }
+        SYS_SIGMASK => crate::process::set_signal_mask(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_GETPID => crate::process::current_pid().unwrap_or(EPERM),
         SYS_POWER => {
             if let Err(error) = crate::process::require_root() {
                 return error;

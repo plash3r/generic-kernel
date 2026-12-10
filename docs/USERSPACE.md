@@ -55,7 +55,15 @@ File descriptors are dynamic and inherited by spawned children. Duplicates
 share an offset. An inode in use through a descriptor currently rejects
 unlink. Anonymous pipes share data across inherited descriptors and report
 `EAGAIN` for operations that would block. `SIGKILL` and default termination
-for `SIGTERM` are delivered at safe scheduling boundaries. UID/GID changes
-from root are supported, and device controls and filesystem mutation are
-restricted. Per-inode access modes, signal handlers and masks, native
-threads, a Linux stack/ELF personality and extended CPU state remain future work.
+for `SIGTERM` are delivered at safe scheduling boundaries. `sigaction`
+supports custom handlers or ignore for `SIGTERM`, `SIGUSR1` and `SIGUSR2`.
+`sigmask` operates on bits numbered from signal minus one. `SIGKILL` remains
+unmaskable. A custom handler receives the signal number as its first argument.
+It returns through the supplied userspace restorer, which invokes
+`sigreturn`; the saved CPU context remains in the kernel. A second handled
+signal stays pending until the current handler returns.
+
+UID/GID changes from root are supported, and device controls and filesystem
+mutation are restricted. Per-inode access modes, user threads, synchronous
+fault handlers, a Linux stack/ELF personality and extended CPU state remain
+future work.

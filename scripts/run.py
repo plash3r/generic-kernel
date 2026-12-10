@@ -322,6 +322,8 @@ if b"GENERIC UAPI: fork and copy-on-write verified" not in output:
     sys.exit(f"fork and copy-on-write smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: file-backed and shared memory verified" not in output:
     sys.exit(f"file-backed and shared memory smoke FAILED; see build/{log_name}")
+if b"GENERIC UAPI: signal masks and safe handler return verified" not in output:
+    sys.exit(f"signal handling smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:

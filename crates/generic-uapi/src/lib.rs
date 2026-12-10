@@ -35,9 +35,19 @@ pub const SYS_FORK: u64 = 28;
 pub const SYS_MMAP_FILE: u64 = 29;
 pub const SYS_SHM_CREATE: u64 = 30;
 pub const SYS_MMAP_SHARED: u64 = 31;
+pub const SYS_SIGACTION: u64 = 32;
+pub const SYS_SIGMASK: u64 = 33;
+pub const SYS_SIGRETURN: u64 = 34;
+pub const SYS_GETPID: u64 = 35;
 
 pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
+
+pub const SIGMASK_BLOCK: u64 = 0;
+pub const SIGMASK_UNBLOCK: u64 = 1;
+pub const SIGMASK_SET: u64 = 2;
 
 pub const PROT_NONE: u64 = 0;
 pub const PROT_READ: u64 = 1;

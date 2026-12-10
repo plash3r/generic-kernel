@@ -1,9 +1,25 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use generic_system::*;
 
 core::arch::global_asm!(".global _start", "_start:", "call generic_main", "ud2",);
+
+core::arch::global_asm!(
+    ".global probe_sigreturn",
+    "probe_sigreturn:",
+    "mov rax, {sigreturn}",
+    "int 0x80",
+    "ud2",
+    sigreturn = const SYS_SIGRETURN,
+);
+
+unsafe extern "C" {
+    fn probe_sigreturn();
+}
+
+static SIGNAL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn generic_main() -> ! {
@@ -50,6 +66,7 @@ extern "C" fn generic_main() -> ! {
     verify_backed_vm();
 
     verify_ipc();
+    verify_signals();
     verify_storage();
 
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
@@ -306,6 +323,48 @@ fn verify_ipc() {
     );
     assert_eq!(call(SYS_KILL, 1, SIGKILL, 0), ENOENT);
     print(b"GENERIC UAPI: pipe and termination signal verified\n");
+}
+
+fn verify_signals() {
+    let pid = call(SYS_GETPID, 0, 0, 0);
+    assert!(!is_error(pid));
+    let entry = probe_signal_handler as *const () as u64;
+    let restorer = probe_sigreturn as *const () as u64;
+    assert_eq!(call(SYS_SIGRETURN, 0, 0, 0), EINVAL);
+    assert_eq!(call(SYS_SIGACTION, SIGKILL, entry, restorer), EINVAL);
+    assert_eq!(call(SYS_SIGACTION, SIGUSR1, entry, restorer), 0);
+    assert_eq!(call(SYS_SIGACTION, SIGUSR2, entry, restorer), 0);
+
+    let mask = 1 << (SIGUSR1 - 1);
+    assert_eq!(call(SYS_SIGMASK, SIGMASK_BLOCK, mask, 0), 0);
+    assert_eq!(call(SYS_KILL, pid, SIGUSR1, 0), 0);
+    assert_eq!(call(SYS_KILL, pid, SIGUSR1, 0), 0);
+    pause();
+    assert_eq!(SIGNAL_COUNT.load(Ordering::SeqCst), 0);
+
+    assert_eq!(call(SYS_SIGMASK, SIGMASK_UNBLOCK, mask, 0), mask);
+    pause();
+    assert_eq!(SIGNAL_COUNT.load(Ordering::SeqCst), 2);
+    assert_eq!(call(SYS_SIGMASK, SIGMASK_BLOCK, 0, 0), 0);
+    assert_eq!(call(SYS_SIGACTION, SIGUSR2, 1, 0), entry);
+    assert_eq!(call(SYS_KILL, pid, SIGUSR2, 0), 0);
+    pause();
+    assert_eq!(SIGNAL_COUNT.load(Ordering::SeqCst), 2);
+    print(b"GENERIC UAPI: signal masks and safe handler return verified\n");
+}
+
+extern "C" fn probe_signal_handler(signal: u64) {
+    match signal {
+        SIGUSR1 => {
+            assert_eq!(SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst), 0);
+            let pid = call(SYS_GETPID, 0, 0, 0);
+            assert_eq!(call(SYS_KILL, pid, SIGUSR2, 0), 0);
+            pause();
+            assert_eq!(SIGNAL_COUNT.load(Ordering::SeqCst), 1);
+        }
+        SIGUSR2 => assert_eq!(SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst), 1),
+        _ => panic!("unexpected signal"),
+    }
 }
 
 fn verify_storage() {

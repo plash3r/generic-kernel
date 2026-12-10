@@ -20,7 +20,7 @@
    and optional Generic GUI. The native ABI has image replacement, dynamic
    descriptors, UID/GID, pipes, termination signals, anonymous VMA memory and fork/COW.
    Private file-backed and anonymous shared mappings are in place. Remaining:
-   complete signal handling, blocking IPC and Linux ELF/ABI integration.
+   synchronous fault handlers, blocking IPC and Linux ELF/ABI integration.
 6. Recontrol userspace runtime: no_std Generic runtime, stable syscall ABI,
    process exit, byte/string output, allocation and panic path.
 7. Storage — GenericFS v1, GPT/MBR partition views, an explicit image
