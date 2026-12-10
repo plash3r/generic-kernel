@@ -45,6 +45,25 @@ Chain indexes are limited to 65,536 clusters per file or directory under the
 current kernel heap budget. Directory listings and short-name indexes have a
 256 KiB working budget. FAT32 updates are synchronous and unjournaled.
 
+## ext2 data volumes
+
+Classic ext2 volumes can be mounted on a whole VirtIO device or a GPT/MBR
+partition. Generic supports regular files and directories, sparse reads and
+writes, truncation, removal and persistent UID, GID and access modes. The
+backend uses direct and up to triple-indirect block pointers with 1, 2 or 4 KiB
+blocks over 512-byte sectors.
+
+The ext2 backend stages each mutation before writing sectors. A failed
+allocation leaves the image unchanged. A detected I/O failure during a
+commit blocks further writes and leaves an unclean volume for `e2fsck`.
+Unclean volumes mount read-only. Staging is bounded to 256 KiB of sectors per
+mutation. Sector commits are unjournaled.
+
+Indexed directories can be traversed. Directory edits require linear
+directories. Inodes with external ACLs and unsupported types such as
+symlinks are outside the current backend. Volumes with unsupported feature
+bits, including ext4 extents and journals, are rejected at mount.
+
 ## virtio-blk
 
 The x86_64 driver discovers the transitional virtio block PCI device through
@@ -116,7 +135,11 @@ test formats a volume with `mkfs.fat`, writes a seed file with `mcopy` and
 checks the data written by Generic with `mtype` and `fsck.fat -n`. It also
 boots with the same volume inside GPT and MBR partitions. QEMU uses a snapshot
 of the matching OVMF variables template so UEFI settings stay off the data
-disk. Set `OVMF_VARS` when the template is stored outside the firmware directory. It boots the normal image with blank and unknown writable disks attached
+disk. Set `OVMF_VARS` when the template is stored outside the firmware directory.
+The ext2 test imports files from `debugfs`, exercises sparse file writes and
+ownership in QEMU, then checks the result with `debugfs` and `e2fsck -fn`.
+Boots that only read the fixture and boots with rejected ext4 images are
+verified by hash. It boots the normal image with blank and unknown writable disks attached
 and compares their SHA-256 hashes before and after boot. Persistent-root
 checks boot raw, MBR and GPT images, recover file contents and access modes
 after reboot, and verify that an invalid root falls back without disk changes.

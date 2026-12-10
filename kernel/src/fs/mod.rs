@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use kernel_core::{
     block::BlockDevice,
+    ext2::{self, Ext2},
     fat32::Fat32,
     genericfs::GenericFs,
     initramfs::{boot_options, create_system_directories, unpack, SYSTEM_DIRECTORIES},
@@ -163,6 +164,8 @@ fn mount_volume(vfs: &mut Vfs, path: &str, device: Box<dyn BlockDevice>) -> Resu
         .map_err(|_| VfsError::Io)?;
     let filesystem: Box<dyn FileSystem> = if header.starts_with(b"GENFS1\0\0") {
         Box::new(GenericFs::mount(device)?)
+    } else if ext2::has_signature(&*device) {
+        Box::new(Ext2::mount(device)?)
     } else {
         Box::new(Fat32::mount(device)?)
     };

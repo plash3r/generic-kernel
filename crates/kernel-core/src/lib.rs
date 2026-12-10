@@ -7,6 +7,7 @@ extern crate std;
 
 pub mod block;
 pub mod elf;
+pub mod ext2;
 pub mod fat32;
 pub mod genericfs;
 pub mod initramfs;

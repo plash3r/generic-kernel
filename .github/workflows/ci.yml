@@ -36,7 +36,7 @@ jobs:
           ref: 1e8b198d42e270ce6aabdbc1f0a22609abba40e3
           path: .deps/generic-gui
       - name: Emulator, ISO and LLVM tools
-        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-system-x86 ovmf xorriso nasm dosfstools mtools
+        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-system-x86 ovmf xorriso nasm dosfstools mtools e2fsprogs
       - name: Generic GUI userspace bridge
         run: |
           test "$(cat userspace/gui/REVISION)" = "1e8b198d42e270ce6aabdbc1f0a22609abba40e3"
@@ -70,6 +70,33 @@ jobs:
             python3 tests/partition_fixture.py "$scheme" build/fat32.img "build/fat32-$scheme.img"
             python3 scripts/run.py --smoke --storage-image "build/fat32-$scheme.img" --expect-storage fat32-recover
           done
+      - name: ext2 interoperability and clean filesystem check
+        run: |
+          printf 'ext2-host-marker' > build/ext2-host.txt
+          python3 -c 'from pathlib import Path; Path("build/ext2-host.bin").write_bytes(b"L" * 300_000)'
+          for block_size in 1024 4096; do
+            volume="build/ext2-$block_size.img"
+            truncate -s 32M "$volume"
+            mke2fs -q -F -t ext2 -b "$block_size" "$volume"
+            debugfs -w -R 'write build/ext2-host.txt /EXT2-FIXTURE' "$volume"
+            debugfs -w -R 'write build/ext2-host.bin "/Linux indirect data.bin"' "$volume"
+            python3 scripts/run.py --smoke --storage-image "$volume" --expect-storage ext2-write
+            sha256sum "$volume" > build/ext2-written.sha256
+            python3 scripts/run.py --smoke --storage-image "$volume" --expect-storage ext2-recover
+            sha256sum -c build/ext2-written.sha256
+            debugfs -R 'dump "/Generic files/Sparse indirect.bin" build/ext2-guest.bin' "$volume"
+            python3 -c 'from pathlib import Path; assert Path("build/ext2-guest.bin").read_bytes() == bytes(300*1024+3) + b"generic-ext2-persisted"'
+            e2fsck -fn "$volume"
+          done
+          for scheme in mbr gpt; do
+            python3 tests/partition_fixture.py "$scheme" build/ext2-1024.img "build/ext2-$scheme.img"
+            python3 scripts/run.py --smoke --storage-image "build/ext2-$scheme.img" --expect-storage ext2-recover
+          done
+          truncate -s 32M build/ext4-unsupported.img
+          mke2fs -q -F -t ext4 build/ext4-unsupported.img
+          sha256sum build/ext4-unsupported.img > build/ext4-unsupported.sha256
+          python3 scripts/run.py --smoke --storage-image build/ext4-unsupported.img --expect-storage skipped
+          sha256sum -c build/ext4-unsupported.sha256
       - name: GPT and MBR storage smoke
         run: |
           for scheme in mbr gpt; do

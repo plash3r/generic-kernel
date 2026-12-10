@@ -72,6 +72,7 @@ extern "C" fn generic_main() -> ! {
     verify_blocking_pipes();
     verify_storage();
     verify_fat32();
+    verify_ext2();
     verify_permissions();
 
     assert_eq!(call(SYS_INPUT_FLUSH, 0, 0, 0), 0);
@@ -812,6 +813,84 @@ fn verify_fat32() {
         assert_eq!(read(SYS_READDIR, directory, &mut buffer), 0);
         release_fd(directory);
         print(b"GENERIC UAPI: FAT32 changes recovered\n");
+    }
+}
+
+fn verify_ext2() {
+    let seed = path_call(SYS_OPEN, b"/mnt/EXT2-FIXTURE", OPEN_READ);
+    if seed == ENOENT {
+        return;
+    }
+    assert!(!is_error(seed));
+    let mut buffer = [0; 64];
+    let length = read(SYS_READ, seed, &mut buffer);
+    release_fd(seed);
+    assert_eq!(length, 16);
+    assert_eq!(&buffer[..16], b"ext2-host-marker");
+    let host_file = path_call(SYS_OPEN, b"/mnt/Linux indirect data.bin", OPEN_READ);
+    assert!(!is_error(host_file));
+    assert_eq!(call(SYS_SEEK, host_file, 285_001, 0), 285_001);
+    assert_eq!(read(SYS_READ, host_file, &mut buffer), 64);
+    assert!(buffer.iter().all(|&byte| byte == b'L'));
+    release_fd(host_file);
+
+    let directory = b"/mnt/Generic files";
+    let path = b"/mnt/Generic files/Sparse indirect.bin";
+    const MARKER: &[u8] = b"generic-ext2-persisted";
+    const OFFSET: u64 = 300 * 1024 + 3;
+    let fd = path_call(SYS_OPEN, path, OPEN_READ);
+    if fd == ENOENT {
+        assert_eq!(path_call(SYS_MKDIR, directory, 0), 0);
+        let temp_dir = b"/mnt/Generic files/temp";
+        let temp_file = b"/mnt/Generic files/temp/reclaim";
+        assert_eq!(path_call(SYS_MKDIR, temp_dir, 0), 0);
+        let fd = path_call(SYS_OPEN, temp_file, OPEN_CREATE | OPEN_WRITE);
+        assert!(!is_error(fd));
+        assert_eq!(call(SYS_SEEK, fd, OFFSET, 0), OFFSET);
+        assert_eq!(write(fd, b"reclaim"), 7);
+        release_fd(fd);
+        let fd = path_call(SYS_OPEN, temp_file, OPEN_TRUNCATE | OPEN_WRITE);
+        assert!(!is_error(fd));
+        assert_eq!(write(fd, b"again"), 5);
+        release_fd(fd);
+        assert_eq!(path_call(SYS_REMOVE, temp_file, 0), 0);
+        assert_eq!(path_call(SYS_REMOVE, temp_dir, 0), 0);
+
+        let fd = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_WRITE);
+        assert!(!is_error(fd));
+        assert_eq!(call(SYS_SEEK, fd, OFFSET, 0), OFFSET);
+        assert_eq!(write(fd, MARKER), MARKER.len() as u64);
+        release_fd(fd);
+        assert_eq!(path_call(SYS_CHOWN, path, pack_owner(70_000, 80_000)), 0);
+        assert_eq!(path_call(SYS_CHMOD, path, 0o640), 0);
+        print(b"GENERIC UAPI: ext2 changes written\n");
+    } else {
+        assert!(!is_error(fd));
+        assert_eq!(call(SYS_SEEK, fd, OFFSET - 64, 0), OFFSET - 64);
+        assert_eq!(read(SYS_READ, fd, &mut buffer), 64);
+        assert_eq!(buffer, [0; 64]);
+        assert_eq!(read(SYS_READ, fd, &mut buffer), MARKER.len() as u64);
+        assert_eq!(&buffer[..MARKER.len()], MARKER);
+        release_fd(fd);
+
+        let mut permissions = FilePermissions::default();
+        assert_eq!(
+            path_call(
+                SYS_STAT_PERMISSIONS,
+                path,
+                &mut permissions as *mut FilePermissions as u64
+            ),
+            0
+        );
+        assert_eq!(
+            permissions,
+            FilePermissions {
+                uid: 70_000,
+                gid: 80_000,
+                mode: 0o640
+            }
+        );
+        print(b"GENERIC UAPI: ext2 changes recovered\n");
     }
 }
 

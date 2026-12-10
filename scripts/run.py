@@ -51,7 +51,7 @@ parser.add_argument(
 parser.add_argument("--storage-image", type=Path, help="attach an explicit raw virtio-blk image")
 parser.add_argument(
     "--expect-storage",
-    choices=("fixture", "recovered", "fat32-write", "fat32-recover", "skipped"),
+    choices=("fixture", "recovered", "fat32-write", "fat32-recover", "ext2-write", "ext2-recover", "skipped"),
     help="assert that the guest used the requested storage fixture or skipped an unknown image",
 )
 args = parser.parse_args()
@@ -85,8 +85,8 @@ elif args.rootfs and storage is None:
     storage = root / "build" / "generic-rootfs.img"
 if args.expect_storage and storage is None:
     parser.error("--expect-storage requires a storage image")
-if args.expect_storage and args.expect_storage.startswith("fat32-") and not args.smoke:
-    parser.error("FAT32 fixtures require --smoke")
+if args.expect_storage and args.expect_storage.startswith(("fat32-", "ext2-")) and not args.smoke:
+    parser.error("FAT32 and ext2 fixtures require --smoke")
 if args.expect_storage and (args.graphical or args.debug):
     parser.error("--expect-storage uses a bounded headless boot")
 
@@ -353,11 +353,13 @@ sys.stdout.buffer.write(output)
 if args.expect_storage == "skipped":
     if b"[warn] storage skipped:" not in output or b" mounted at /mnt:" in output:
         sys.exit(f"unknown storage was not skipped; see build/{log_name}")
-elif args.expect_storage in ("fat32-write", "fat32-recover"):
-    action = b"written" if args.expect_storage == "fat32-write" else b"recovered"
-    marker = b"GENERIC UAPI: FAT32 changes " + action
-    if b"[ok] fat32 mounted at /mnt:" not in output or marker not in output:
-        sys.exit(f"FAT32 storage smoke FAILED; see build/{log_name}")
+elif args.expect_storage in ("fat32-write", "fat32-recover", "ext2-write", "ext2-recover"):
+    filesystem, operation = args.expect_storage.split("-")
+    label = "FAT32" if filesystem == "fat32" else "ext2"
+    action = "written" if operation == "write" else "recovered"
+    marker = f"GENERIC UAPI: {label} changes {action}".encode()
+    if f"[ok] {filesystem} mounted at /mnt:".encode() not in output or marker not in output:
+        sys.exit(f"{label} storage smoke FAILED; see build/{log_name}")
 elif args.expect_storage in ("fixture", "recovered"):
     if b"[ok] GenericFS read the storage fixture" not in output:
         sys.exit(f"storage fixture was not read; see build/{log_name}")
@@ -417,7 +419,7 @@ if b"GENERIC UAPI: blocking pipe wakeups verified" not in output:
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:
-    mounts = (b"[ok] GenericFS mounted at /mnt:", b"[ok] fat32 mounted at /mnt:")
+    mounts = (b"[ok] GenericFS mounted at /mnt:", b"[ok] fat32 mounted at /mnt:", b"[ok] ext2 mounted at /mnt:")
     if not any(marker in output for marker in mounts):
         sys.exit(f"storage smoke FAILED; see build/{log_name}")
 
