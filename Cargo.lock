@@ -180,6 +180,7 @@ name = "generic-kernel"
 version = "0.1.0"
 dependencies = [
  "bootloader_api",
+ "generic-uapi",
  "kernel-core",
  "noto-sans-mono-bitmap",
  "spin",
@@ -192,6 +193,17 @@ version = "0.1.0"
 dependencies = [
  "kernel-core",
 ]
+
+[[package]]
+name = "generic-system"
+version = "0.1.0"
+dependencies = [
+ "generic-uapi",
+]
+
+[[package]]
+name = "generic-uapi"
+version = "0.1.0"
 
 [[package]]
 name = "getrandom"

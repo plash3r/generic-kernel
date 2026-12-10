@@ -2,7 +2,9 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use kernel_core::{
     block::BlockDevice,
     genericfs::GenericFs,
-    vfs::{normalize_path, DirEntry, Metadata, MountInfo, NodeKind, RamFs, Vfs, VfsError},
+    vfs::{
+        normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, RamFs, Vfs, VfsError,
+    },
 };
 use spin::Mutex;
 
@@ -59,6 +61,47 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     *global = Some(vfs);
 }
 
+pub fn open(path: &str, create: bool, truncate: bool) -> Result<OpenNode, VfsError> {
+    with_vfs(|vfs| {
+        let node = match vfs.open_node(path) {
+            Err(VfsError::NotFound) if create => {
+                vfs.create_file(path)?;
+                vfs.open_node(path)?
+            }
+            result => result?,
+        };
+        if truncate {
+            vfs.truncate(path, 0)?;
+        }
+        Ok(node)
+    })
+}
+
+pub fn read_node(node: OpenNode, offset: usize, buffer: &mut [u8]) -> Result<usize, VfsError> {
+    with_vfs(|vfs| vfs.read_node(node, offset, buffer))
+}
+
+pub fn write_node(
+    node: OpenNode,
+    offset: usize,
+    bytes: &[u8],
+    append: bool,
+) -> Result<(usize, usize), VfsError> {
+    with_vfs(|vfs| {
+        let offset = if append {
+            usize::try_from(vfs.node_metadata(node)?.len).map_err(|_| VfsError::OffsetOverflow)?
+        } else {
+            offset
+        };
+        let count = vfs.write_node(node, offset, bytes)?;
+        Ok((count, offset + count))
+    })
+}
+
+pub fn node_entries(node: OpenNode) -> Result<Vec<DirEntry>, VfsError> {
+    with_vfs(|vfs| vfs.node_entries(node))
+}
+
 pub fn canonicalize(cwd: &str, path: &str) -> Result<String, VfsError> {
     normalize_path(cwd, path)
 }
@@ -69,6 +112,29 @@ pub fn metadata(path: &str) -> Result<Metadata, VfsError> {
 
 pub fn read_dir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
     with_vfs(|vfs| vfs.read_dir(path))
+}
+
+pub fn read_executable(path: &str) -> Result<Vec<u8>, VfsError> {
+    const MAX_ELF_BYTES: usize = 256 * 1024;
+    with_vfs(|vfs| {
+        let metadata = vfs.metadata(path)?;
+        if metadata.kind != NodeKind::File {
+            return Err(VfsError::IsDirectory);
+        }
+        let length = usize::try_from(metadata.len).map_err(|_| VfsError::OffsetOverflow)?;
+        if length > MAX_ELF_BYTES {
+            return Err(VfsError::NoSpace);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| VfsError::NoSpace)?;
+        bytes.resize(length, 0);
+        if vfs.read(path, 0, &mut bytes)? != length {
+            return Err(VfsError::Io);
+        }
+        Ok(bytes)
+    })
 }
 
 pub fn read_file(path: &str) -> Result<Vec<u8>, VfsError> {
@@ -120,7 +186,13 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
 }
 
 pub fn remove(path: &str) -> Result<(), VfsError> {
-    with_vfs(|vfs| vfs.remove(path))
+    with_vfs(|vfs| {
+        let node = vfs.open_node(path)?;
+        if crate::process::node_is_open(node) {
+            return Err(VfsError::Busy);
+        }
+        vfs.remove(path)
+    })
 }
 
 pub fn mounts() -> Vec<MountInfo> {

@@ -44,6 +44,19 @@ impl Write for Serial {
     }
 }
 
+pub fn read_byte() -> Option<u8> {
+    interrupts::without_interrupts(|| {
+        let _serial = SERIAL.try_lock()?;
+        // SAFETY: the lock serializes access to COM1 status and data ports.
+        unsafe {
+            if Port::<u8>::new(0x3fd).read() & 1 == 0 {
+                return None;
+            }
+            Some(Port::<u8>::new(0x3f8).read())
+        }
+    })
+}
+
 pub fn write_bytes(bytes: &[u8]) {
     interrupts::without_interrupts(|| {
         if let Some(mut serial) = SERIAL.try_lock() {

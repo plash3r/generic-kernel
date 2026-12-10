@@ -1,0 +1,46 @@
+#![no_std]
+
+pub const ABI_VERSION: u32 = 1;
+
+pub const SYS_EXIT: u64 = 0;
+pub const SYS_TICKS: u64 = 1;
+pub const SYS_WRITE: u64 = 2;
+pub const SYS_DISPLAY_INFO: u64 = 3;
+pub const SYS_DISPLAY_PRESENT: u64 = 4;
+pub const SYS_INPUT_POLL: u64 = 5;
+pub const SYS_READ: u64 = 6;
+pub const SYS_SPAWN: u64 = 7;
+pub const SYS_WAIT: u64 = 8;
+pub const SYS_PAUSE: u64 = 9;
+
+pub const SYS_OPEN: u64 = 10;
+pub const SYS_CLOSE: u64 = 11;
+pub const SYS_DUP: u64 = 12;
+pub const SYS_SEEK: u64 = 13;
+pub const SYS_READDIR: u64 = 14;
+pub const SYS_KIND: u64 = 15;
+pub const SYS_MKDIR: u64 = 16;
+pub const SYS_REMOVE: u64 = 17;
+pub const SYS_GET_ID: u64 = 18;
+pub const SYS_SET_IDS: u64 = 19;
+pub const SYS_POWER: u64 = 20;
+
+pub const OPEN_READ: u64 = 1;
+pub const OPEN_WRITE: u64 = 2;
+pub const OPEN_CREATE: u64 = 4;
+pub const OPEN_TRUNCATE: u64 = 8;
+pub const OPEN_APPEND: u64 = 16;
+
+pub const ENOSYS: u64 = (-2i64) as u64;
+pub const EBADF: u64 = (-3i64) as u64;
+pub const EFAULT: u64 = (-4i64) as u64;
+pub const E2BIG: u64 = (-5i64) as u64;
+pub const EINVAL: u64 = (-6i64) as u64;
+pub const ENODEV: u64 = (-7i64) as u64;
+pub const ENOENT: u64 = (-9i64) as u64;
+pub const ECHILD: u64 = (-10i64) as u64;
+pub const EAGAIN: u64 = (-11i64) as u64;
+pub const EIO: u64 = (-12i64) as u64;
+pub const EMFILE: u64 = (-13i64) as u64;
+pub const EPERM: u64 = (-14i64) as u64;
+pub const EBUSY: u64 = (-15i64) as u64;

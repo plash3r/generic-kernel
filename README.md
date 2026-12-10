@@ -177,6 +177,14 @@ It produces build/generic-uefi.img.
 
 The encoded image is build/generic-x128.img.
 
+## Userspace boot
+
+The release image starts `/bin/init` as PID 1. Init starts Generic GUI when
+packaged and otherwise runs the serial shell. Set `GENERIC_GUI=off` when
+building a text-only image from a workspace that also contains Generic GUI.
+Run `python3 scripts/run.py --shell-smoke` to test shell commands and restart.
+See [Generic userspace ABI](docs/USERSPACE.md) for the interface.
+
 ## Component builds
 
 `bash scripts/build-kernel.sh release` builds the kernel ELF independently.

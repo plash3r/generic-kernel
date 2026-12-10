@@ -3,9 +3,11 @@
 import argparse
 import os
 from pathlib import Path
+import selectors
 import shutil
 import subprocess
 import sys
+import time
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -15,6 +17,7 @@ parser.add_argument(
     action="store_true",
     help="boot a normal GUI-enabled image and require the first userspace desktop frame",
 )
+parser.add_argument("--shell-smoke", action="store_true", help="test the normal serial shell")
 parser.add_argument("--debug", action="store_true", help="wait for GDB on localhost:1234")
 parser.add_argument(
     "--graphical",
@@ -46,6 +49,8 @@ args = parser.parse_args()
 
 if args.smoke and args.debug:
     parser.error("--smoke and --debug are mutually exclusive")
+if args.shell_smoke and any((args.smoke, args.debug, args.graphical, args.gui_smoke, args.iso, args.storage, args.storage_image)):
+    parser.error("--shell-smoke uses the normal UEFI image without additional devices")
 if args.gui_smoke and (args.smoke or args.debug or args.graphical):
     parser.error("--gui-smoke cannot be combined with --smoke, --debug or --graphical")
 if args.gui_smoke and (args.iso or args.bios or args.storage or args.storage_image):
@@ -150,6 +155,55 @@ if not args.graphical:
 if args.debug:
     cmd += ["-S", "-gdb", "tcp:127.0.0.1:1234"]
 
+if args.shell_smoke:
+    output = bytearray()
+    position = 0
+    deadline = time.monotonic() + 40
+    log_path = root / "build" / "shell-smoke.log"
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+        try:
+            with selectors.DefaultSelector() as watch:
+                watch.register(vm.stdout, selectors.EVENT_READ)
+
+                def expect(marker):
+                    global position
+                    while (found := output.find(marker, position)) < 0:
+                        if not watch.select(max(0, deadline - time.monotonic())):
+                            raise RuntimeError(f"timed out waiting for {marker!r}")
+                        chunk = os.read(vm.stdout.fileno(), 4096)
+                        if not chunk:
+                            raise RuntimeError(f"QEMU exited while waiting for {marker!r}")
+                        output.extend(chunk)
+                        if b"GENERIC: PANIC" in output:
+                            raise RuntimeError("guest reported a kernel panic")
+                    position = found + len(marker)
+
+                def command(line, marker):
+                    vm.stdin.write(line + b"\r")
+                    vm.stdin.flush()
+                    expect(marker)
+
+                expect(b"GENERIC USER: init PID 1 started")
+                expect(b"generic:/# ")
+                command(b"mkdir /tmp/foundation", b"generic:/# ")
+                command(b"cd /tmp/foundation", b"generic:/tmp/foundation# ")
+                command(b"write state.txt first", b"generic:/tmp/foundation# ")
+                command(b"append state.txt -round", b"generic:/tmp/foundation# ")
+                command(b"ls", b"state.txt\r\ngeneric:/tmp/foundation# ")
+                command(b"cat state.txt", b"first-roundgeneric:/tmp/foundation# ")
+                command(b"exit", b"GENERIC USER: shell ready")
+                if b"GENERIC: PANIC" in output or b"GENERIC USER: shell panic" in output:
+                    raise RuntimeError("guest reported a panic")
+        except RuntimeError as error:
+            sys.exit(f"Shell smoke FAILED: {error}; see build/{log_path.name}")
+        finally:
+            vm.terminate()
+            vm.wait(timeout=5)
+            log_path.write_bytes(output)
+
+    print("Shell smoke PASSED: PID 1 started and restarted the userspace shell")
+    sys.exit(0)
+
 if args.gui_smoke:
     try:
         result = subprocess.run(
@@ -250,6 +304,8 @@ if b"[ok] process released user pages and page tables" not in output:
     sys.exit(f"process memory reclamation smoke FAILED; see build/{log_name}")
 if b"[ok] timer preempted ring 3 and preserved registers and SSE" not in output:
     sys.exit(f"user preemption smoke FAILED; see build/{log_name}")
+if b"GENERIC UAPI: descriptors and credentials verified" not in output:
+    sys.exit(f"descriptor and credentials smoke FAILED; see build/{log_name}")
 if b"[ok] framebuffer console smoke" not in output:
     sys.exit(f"framebuffer console smoke FAILED; see build/{log_name}")
 if storage is not None and args.expect_storage is None:

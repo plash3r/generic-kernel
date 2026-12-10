@@ -1,10 +1,14 @@
-use alloc::{string::String, vec::Vec};
+use crate::arch::user::Exit;
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use generic_uapi::*;
+use kernel_core::vfs::{OpenNode, VfsError};
 use kernel_core::{elf::ElfImage, PAGE_SIZE};
 use spin::Mutex;
 
-const USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
+const USER_STACK_TOP: u64 = 0x0000_0000_0400_0000;
 const USER_LIMIT: u64 = 1u64 << 39;
+const MAX_PROCESSES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessState {
@@ -13,23 +17,38 @@ pub enum ProcessState {
     Exited,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 enum FdKind {
     Stdin,
     Stdout,
     Stderr,
+    File(Arc<OpenFile>),
+}
+
+struct OpenFile {
+    node: OpenNode,
+    offset: Mutex<usize>,
+    flags: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Credentials {
+    uid: u32,
+    gid: u32,
 }
 
 struct Process {
     pid: u64,
+    parent: u64,
     name: String,
     state: ProcessState,
     entry: u64,
     cr3: u64,
     address_space: Option<crate::mm::UserAddressSpace>,
     stack_top: u64,
-    fds: [Option<FdKind>; 3],
-    exit_code: Option<u64>,
+    fds: Vec<Option<FdKind>>,
+    credentials: Credentials,
+    exit: Option<Exit>,
 }
 
 #[derive(Clone, Debug)]
@@ -59,92 +78,61 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static PROBE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
 static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
-static INIT_PID: AtomicU64 = AtomicU64::new(0);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static INIT_TASK_ID: AtomicU64 = AtomicU64::new(0);
 
-pub fn init_probe() {
-    if PROBE_OK.load(Ordering::SeqCst) {
-        return;
+pub fn init() {
+    KERNEL_ROOT.store(crate::mm::active_address_space().root, Ordering::SeqCst);
+}
+
+fn kernel_space() -> crate::mm::AddressSpace {
+    crate::mm::AddressSpace {
+        root: KERNEL_ROOT.load(Ordering::SeqCst),
     }
+}
 
-    let bytes = crate::vfs::read_file("/bin/init").expect("/bin/init missing from initramfs");
-    let image = ElfImage::parse(&bytes).expect("invalid /bin/init ELF");
-
-    let kernel_space = crate::mm::active_address_space();
-    let physical_before = crate::mm::stats().physical_free;
-    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space)
-        .expect("failed to create /bin/init address space");
-    let process_root = process_space.handle().root;
-    assert_ne!(
-        kernel_space.root, process_root,
-        "userspace process reused the kernel CR3"
-    );
-
-    load_image(&image, &mut process_space).expect("failed to map /bin/init");
-    process_space
-        .map_page(USER_STACK_BASE, true, false, &[])
-        .expect("failed to map userspace stack");
-    let stack_top = USER_STACK_BASE + PAGE_SIZE;
-
-    let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
-    {
-        let mut processes = PROCESSES.lock();
-        processes.push(Process {
-            pid,
-            name: String::from("/bin/init"),
-            state: ProcessState::Ready,
-            entry: image.entry(),
-            cr3: process_root,
-            address_space: Some(process_space),
-            stack_top,
-            fds: [
-                Some(FdKind::Stdin),
-                Some(FdKind::Stdout),
-                Some(FdKind::Stderr),
-            ],
-            exit_code: None,
-        });
-    }
-
-    INIT_PID.store(pid, Ordering::SeqCst);
-    let task_id =
-        crate::task::spawn("process/init", run_init_process).expect("failed to schedule /bin/init");
-    INIT_TASK_ID.store(task_id, Ordering::SeqCst);
-
-    for _ in 0..128 {
-        let exited = PROCESSES
-            .lock()
-            .iter()
-            .find(|process| process.pid == pid)
-            .map(|process| process.state == ProcessState::Exited)
-            .unwrap_or(false);
-        if exited {
-            break;
+#[cfg(not(feature = "smoke"))]
+pub fn supervise_init() -> Result<u64, &'static str> {
+    let (pid, _) = spawn_program(0, "/bin/init", 16)?;
+    assert_eq!(pid, 1, "init owns PID 1");
+    loop {
+        if let Some(exit) = child_exit(0, pid)? {
+            reap(0, pid);
+            return Ok(exit.status());
         }
-        crate::task::yield_now();
+        crate::task::sleep_ticks(1);
     }
+}
 
-    let exit = PROCESSES
-        .lock()
-        .iter()
-        .find(|process| process.pid == pid)
-        .and_then(|process| process.exit_code)
-        .expect("scheduled /bin/init did not exit");
-
-    assert!(
-        exit > 0 && exit != crate::arch::user::ENOSYS,
-        "userspace init syscall path failed"
-    );
-
+#[cfg(feature = "smoke")]
+pub fn init_probe() {
+    let physical_before = crate::mm::stats().physical_free;
+    let (pid, task_id) = spawn_program(0, "/bin/init", 1).expect("failed to schedule /bin/init");
+    assert_eq!(pid, 1, "init owns PID 1");
+    INIT_TASK_ID.store(task_id, Ordering::SeqCst);
+    let deadline = crate::arch::timer::ticks() + crate::arch::timer::HZ;
+    let exit = loop {
+        if let Some(exit) = child_exit(0, pid).expect("scheduled init disappeared") {
+            break exit;
+        }
+        assert!(
+            crate::arch::timer::ticks() < deadline,
+            "scheduled init did not exit"
+        );
+        crate::task::sleep_ticks(1);
+    };
+    assert!(matches!(exit, Exit::Status(1..)));
     assert_eq!(crate::mm::stats().physical_free, physical_before);
     PROBE_OK.store(true, Ordering::SeqCst);
 
-    crate::log!("[ok] process released user pages and page tables\n");
+    let processes = PROCESSES.lock();
+    let process = processes.iter().find(|process| process.pid == pid).unwrap();
     let user = crate::arch::user::diagnostics();
+    crate::log!("[ok] process released user pages and page tables\n");
     crate::log!(
         "[ok] process address space: kernel CR3={:#x}, pid1 CR3={:#x}, private page-table tree\n",
-        kernel_space.root,
-        process_root
+        kernel_space().root,
+        process.cr3
     );
     crate::log!(
         "[ok] userspace scheduler task: pid={} task={} ready->running->exited\n",
@@ -153,27 +141,20 @@ pub fn init_probe() {
     );
     crate::log!(
         "[ok] userspace ELF /bin/init: entry={:#x}, CPL{}, exit={}\n",
-        image.entry(),
+        process.entry,
         user.last_cpl,
-        exit
+        exit.status()
     );
 }
 
-fn run_init_process() {
-    let pid = INIT_PID.load(Ordering::SeqCst);
-    assert_ne!(pid, 0, "scheduled userspace task missing PID");
-
-    let (entry, stack_top, process_space) = {
+fn run_process(pid: u64) {
+    let (entry, stack_top, process_space, is_gui) = {
         let mut processes = PROCESSES.lock();
         let process = processes
             .iter_mut()
             .find(|process| process.pid == pid)
             .expect("scheduled userspace process disappeared");
-        assert_eq!(
-            process.state,
-            ProcessState::Ready,
-            "scheduled userspace process was not ready"
-        );
+        assert_eq!(process.state, ProcessState::Ready);
         process.state = ProcessState::Running;
         (
             process.entry,
@@ -182,29 +163,99 @@ fn run_init_process() {
                 .address_space
                 .take()
                 .expect("process owns its address space"),
+            process.name == "/bin/generic-gui",
         )
     };
-
-    let kernel_space = crate::mm::active_address_space();
-    let exit = run_user(pid, entry, stack_top, kernel_space, process_space.handle()).status();
-    drop(process_space);
-
-    {
-        let mut processes = PROCESSES.lock();
-        let process = processes
-            .iter_mut()
-            .find(|process| process.pid == pid)
-            .expect("userspace process disappeared after exit");
-        process.state = ProcessState::Exited;
-        process.exit_code = Some(exit);
+    if is_gui {
+        crate::arch::input::drain();
+        crate::log!(
+            "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
+            pid,
+            entry,
+            process_space.handle().root
+        );
     }
 
-    LAST_EXIT.store(exit, Ordering::SeqCst);
+    let exit = run_user(
+        pid,
+        entry,
+        stack_top,
+        kernel_space(),
+        process_space.handle(),
+    );
+    drop(process_space);
+
+    let mut processes = PROCESSES.lock();
+    let process = processes
+        .iter_mut()
+        .find(|process| process.pid == pid)
+        .expect("userspace process disappeared after exit");
+    process.state = ProcessState::Exited;
+    process.exit = Some(exit);
+    process.fds = Vec::new();
+    let adoptive_parent = if pid == 1 { 0 } else { 1 };
+    for child in processes.iter_mut().filter(|process| process.parent == pid) {
+        child.parent = adoptive_parent;
+    }
+    LAST_EXIT.store(exit.status(), Ordering::SeqCst);
 }
 
-pub fn launch_graphical_shell() -> Result<u64, &'static str> {
-    crate::arch::input::drain();
-    run_program("/bin/generic-gui", 16).map(crate::arch::user::Exit::status)
+fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), &'static str> {
+    let pid = create_process(parent, path, stack_pages)?;
+    if let Some(task) = crate::task::spawn_process(run_process, pid) {
+        return Ok((pid, task));
+    }
+
+    let mut processes = PROCESSES.lock();
+    let index = processes
+        .iter()
+        .position(|process| process.pid == pid)
+        .unwrap();
+    processes.swap_remove(index);
+    Err("failed to schedule process")
+}
+
+pub fn spawn_child(path: &str) -> Result<u64, &'static str> {
+    let parent = current_pid()?;
+    spawn_program(parent, path, 16).map(|(pid, _)| pid)
+}
+
+pub fn current_pid() -> Result<u64, &'static str> {
+    let pid = CURRENT_PID.load(Ordering::SeqCst);
+    if pid == 0 {
+        return Err("no current userspace process");
+    }
+    Ok(pid)
+}
+
+pub fn child_exit(parent: u64, pid: u64) -> Result<Option<Exit>, &'static str> {
+    let processes = PROCESSES.lock();
+    let child = processes
+        .iter()
+        .find(|process| process.pid == pid && process.parent == parent)
+        .ok_or("no such child process")?;
+    Ok(child.exit)
+}
+
+pub fn wait_child(parent: u64, pid: u64) -> Result<Option<(u64, Exit)>, &'static str> {
+    let processes = PROCESSES.lock();
+    let mut children = processes
+        .iter()
+        .filter(|child| child.parent == parent && (pid == 0 || child.pid == pid))
+        .peekable();
+    if children.peek().is_none() {
+        return Err("no such child process");
+    }
+    Ok(children.find_map(|child| child.exit.map(|exit| (child.pid, exit))))
+}
+
+pub fn reap(parent: u64, pid: u64) {
+    let mut processes = PROCESSES.lock();
+    if let Some(index) = processes.iter().position(|child| {
+        child.parent == parent && child.pid == pid && child.state == ProcessState::Exited
+    }) {
+        processes.swap_remove(index);
+    }
 }
 
 #[cfg(feature = "smoke")]
@@ -265,83 +316,71 @@ mod preemption_smoke {
 #[cfg(feature = "smoke")]
 pub use preemption_smoke::run as preemption_smoke_test;
 
-fn run_program(path: &str, stack_pages: u64) -> Result<crate::arch::user::Exit, &'static str> {
-    const STACK_TOP: u64 = 0x0000_0000_0400_0000;
+#[cfg(feature = "smoke")]
+pub fn uapi_smoke_test() {
+    assert_eq!(run_program("/bin/uapi-probe", 16), Ok(Exit::Status(0)));
+}
 
-    let bytes = crate::vfs::read_file(path).map_err(|_| "could not read userspace program")?;
-    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
-
-    let kernel_space = crate::mm::active_address_space();
-    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space)?;
-    let process_root = process_space.handle().root;
-    if process_root == kernel_space.root {
-        return Err("graphical shell reused the kernel CR3");
-    }
-
-    load_image(&image, &mut process_space)?;
-    for page in 0..stack_pages {
-        let address = STACK_TOP
-            .checked_sub((page + 1) * PAGE_SIZE)
-            .ok_or("graphical shell stack address underflow")?;
-        process_space
-            .map_page(address, true, false, &[])
-            .map_err(|_| "failed to map graphical shell stack")?;
-    }
-
-    let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
-    {
-        let mut processes = PROCESSES.lock();
-        processes.push(Process {
-            pid,
-            name: String::from(path),
-            state: ProcessState::Ready,
-            entry: image.entry(),
-            cr3: process_root,
-            address_space: None,
-            stack_top: STACK_TOP,
-            fds: [
-                Some(FdKind::Stdin),
-                Some(FdKind::Stdout),
-                Some(FdKind::Stderr),
-            ],
-            exit_code: None,
-        });
-        let process = processes
-            .iter_mut()
-            .find(|process| process.pid == pid)
-            .ok_or("graphical shell process disappeared")?;
-        process.state = ProcessState::Running;
-    }
-
-    if path == "/bin/generic-gui" {
-        crate::log!(
-            "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
-            pid,
-            image.entry(),
-            process_root
-        );
-    }
-
-    let exit = run_user(
-        pid,
-        image.entry(),
-        STACK_TOP,
-        kernel_space,
-        process_space.handle(),
-    );
-    drop(process_space);
-
-    {
-        let mut processes = PROCESSES.lock();
-        let process = processes
-            .iter_mut()
-            .find(|process| process.pid == pid)
-            .ok_or("graphical shell process disappeared after exit")?;
-        process.state = ProcessState::Exited;
-        process.exit_code = Some(exit.status());
-    }
-    LAST_EXIT.store(exit.status(), Ordering::SeqCst);
+#[cfg(feature = "smoke")]
+fn run_program(path: &str, stack_pages: u64) -> Result<Exit, &'static str> {
+    let pid = create_process(0, path, stack_pages)?;
+    run_process(pid);
+    let exit = child_exit(0, pid)?.ok_or("process did not exit")?;
+    reap(0, pid);
     Ok(exit)
+}
+
+fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'static str> {
+    if PROCESSES.lock().len() >= MAX_PROCESSES {
+        return Err("process table is full");
+    }
+    let bytes =
+        crate::vfs::read_executable(path).map_err(|_| "could not read userspace program")?;
+    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
+    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space())?;
+    let process_root = process_space.handle().root;
+    load_image(&image, &mut process_space)?;
+    for page in 1..=stack_pages {
+        process_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
+    }
+
+    let mut processes = PROCESSES.lock();
+    processes
+        .try_reserve(1)
+        .map_err(|_| "process table allocation failed")?;
+    let mut fds = vec![
+        Some(FdKind::Stdin),
+        Some(FdKind::Stdout),
+        Some(FdKind::Stderr),
+    ];
+    let credentials = if let Some(parent) = processes.iter().find(|process| process.pid == parent) {
+        fds.clear();
+        fds.try_reserve_exact(parent.fds.len())
+            .map_err(|_| "FD allocation failed")?;
+        fds.extend(parent.fds.iter().cloned());
+        parent.credentials
+    } else {
+        Credentials::default()
+    };
+    let pid = NEXT_PID
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |pid| {
+            (pid < i64::MAX as u64).then_some(pid + 1)
+        })
+        .map_err(|_| "PID space exhausted")?;
+    processes.push(Process {
+        pid,
+        parent,
+        name: String::from(path),
+        state: ProcessState::Ready,
+        entry: image.entry(),
+        cr3: process_root,
+        address_space: Some(process_space),
+        stack_top: USER_STACK_TOP,
+        fds,
+        credentials,
+        exit: None,
+    });
+    Ok(pid)
 }
 
 fn run_user(
@@ -357,9 +396,13 @@ fn run_user(
     }
 
     activate(pid, user);
-    let exit = crate::arch::user::enter(entry, stack_top, || {
+    let exit = crate::arch::user::enter(entry, stack_top, |requested| {
         activate(0, kernel);
-        crate::task::checkpoint();
+        if requested {
+            crate::task::sleep_ticks(1);
+        } else {
+            crate::task::checkpoint();
+        }
         activate(pid, user);
     });
     activate(0, kernel);
@@ -367,7 +410,7 @@ fn run_user(
 }
 
 pub fn diagnostics() -> Diagnostics {
-    let kernel_cr3 = crate::mm::active_address_space().root;
+    let kernel_cr3 = kernel_space().root;
     let processes = PROCESSES.lock();
     let process_cr3 = processes.first().map(|process| process.cr3).unwrap_or(0);
     Diagnostics {
@@ -392,50 +435,232 @@ pub fn processes() -> Vec<ProcessInfo> {
             entry: process.entry,
             cr3: process.cr3,
             fd_count: process.fds.iter().flatten().count(),
-            exit_code: process.exit_code,
+            exit_code: process.exit.map(Exit::status),
         })
         .collect()
 }
 
-pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, &'static str> {
-    let pid = CURRENT_PID.load(Ordering::SeqCst);
-    if pid == 0 {
-        return Err("no current userspace process");
-    }
+fn with_current<T>(operation: impl FnOnce(&mut Process) -> Result<T, u64>) -> Result<T, u64> {
+    let pid = current_pid().map_err(|_| EBADF)?;
+    let mut processes = PROCESSES.lock();
+    let process = processes
+        .iter_mut()
+        .find(|process| process.pid == pid)
+        .ok_or(EBADF)?;
+    operation(process)
+}
 
-    let kind = {
-        let processes = PROCESSES.lock();
-        let process = processes
-            .iter()
-            .find(|process| process.pid == pid && process.state == ProcessState::Running)
-            .ok_or("current process is not runnable")?;
-        let index = usize::try_from(fd).map_err(|_| "file descriptor out of range")?;
+fn descriptor(fd: u64) -> Result<FdKind, u64> {
+    with_current(|process| {
         process
             .fds
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or("bad file descriptor")?
-    };
+            .get(fd as usize)
+            .and_then(|fd| fd.clone())
+            .ok_or(EBADF)
+    })
+}
 
-    match kind {
+fn insert_fd(process: &mut Process, fd: FdKind) -> Result<u64, u64> {
+    if let Some(index) = process.fds.iter().position(Option::is_none) {
+        process.fds[index] = Some(fd);
+        return Ok(index as u64);
+    }
+    if process.fds.len() >= 256 {
+        return Err(EMFILE);
+    }
+    process.fds.try_reserve(1).map_err(|_| EMFILE)?;
+    let index = process.fds.len();
+    process.fds.push(Some(fd));
+    Ok(index as u64)
+}
+
+pub fn fs_error(error: VfsError) -> u64 {
+    match error {
+        VfsError::NotFound => ENOENT,
+        VfsError::Busy => EBUSY,
+        VfsError::InvalidPath | VfsError::InvalidName | VfsError::NotDirectory => EINVAL,
+        _ => EIO,
+    }
+}
+
+pub fn open_fd(path: &str, flags: u64) -> Result<u64, u64> {
+    let write_flags = OPEN_CREATE | OPEN_TRUNCATE | OPEN_APPEND;
+    if flags & !(OPEN_READ | OPEN_WRITE | write_flags) != 0
+        || flags & (OPEN_READ | OPEN_WRITE) == 0
+        || flags & write_flags != 0 && flags & OPEN_WRITE == 0
+    {
+        return Err(EINVAL);
+    }
+    if flags & OPEN_WRITE != 0 {
+        require_root()?;
+    }
+    with_current(|process| {
+        if process.fds.len() >= 256 && process.fds.iter().all(Option::is_some) {
+            return Err(EMFILE);
+        }
+        if process.fds.iter().all(Option::is_some) {
+            process.fds.try_reserve(1).map_err(|_| EMFILE)?;
+        }
+        Ok(())
+    })?;
+    let node = crate::vfs::open(path, flags & OPEN_CREATE != 0, flags & OPEN_TRUNCATE != 0)
+        .map_err(fs_error)?;
+    let file = FdKind::File(Arc::new(OpenFile {
+        node,
+        offset: Mutex::new(0),
+        flags,
+    }));
+    with_current(|process| insert_fd(process, file))
+}
+
+pub fn close_fd(fd: u64) -> Result<u64, u64> {
+    with_current(|process| {
+        process
+            .fds
+            .get_mut(fd as usize)
+            .and_then(Option::take)
+            .ok_or(EBADF)?;
+        Ok(0)
+    })
+}
+
+pub fn dup_fd(fd: u64) -> Result<u64, u64> {
+    let fd = descriptor(fd)?;
+    with_current(|process| insert_fd(process, fd))
+}
+
+pub fn seek_fd(fd: u64, offset: u64) -> Result<u64, u64> {
+    let FdKind::File(file) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    if offset > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
+    *file.offset.lock() = offset as usize;
+    Ok(offset)
+}
+
+pub fn read_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
+    match descriptor(fd)? {
+        FdKind::Stdin => {
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            buffer[0] = crate::arch::serial::read_byte().ok_or(EAGAIN)?;
+            Ok(1)
+        }
+        FdKind::File(file) => {
+            if file.flags & OPEN_READ == 0 {
+                return Err(EBADF);
+            }
+            let mut offset = file.offset.lock();
+            let count = crate::vfs::read_node(file.node, *offset, buffer).map_err(fs_error)?;
+            *offset = offset.checked_add(count).ok_or(EIO)?;
+            Ok(count)
+        }
+        _ => Err(EBADF),
+    }
+}
+
+pub fn read_dir_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
+    let FdKind::File(file) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    if file.flags & OPEN_READ == 0 {
+        return Err(EBADF);
+    }
+    let mut offset = file.offset.lock();
+    let entries = crate::vfs::node_entries(file.node).map_err(fs_error)?;
+    let Some(entry) = entries.get(*offset) else {
+        return Ok(0);
+    };
+    let name = entry.name.as_bytes();
+    if name.len() > buffer.len() {
+        return Err(E2BIG);
+    }
+    buffer[..name.len()].copy_from_slice(name);
+    *offset += 1;
+    Ok(name.len())
+}
+
+pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
+    match descriptor(fd)? {
         FdKind::Stdout | FdKind::Stderr => {
             crate::arch::serial::write_bytes(data);
             Ok(data.len())
         }
-        FdKind::Stdin => Err("file descriptor is not writable"),
+        FdKind::File(file) => {
+            if file.flags & OPEN_WRITE == 0 {
+                return Err(EBADF);
+            }
+            let mut offset = file.offset.lock();
+            let (count, next) =
+                crate::vfs::write_node(file.node, *offset, data, file.flags & OPEN_APPEND != 0)
+                    .map_err(fs_error)?;
+            *offset = next;
+            Ok(count)
+        }
+        FdKind::Stdin => Err(EBADF),
     }
+}
+
+pub fn node_is_open(node: OpenNode) -> bool {
+    PROCESSES.lock().iter().any(|process| {
+        process
+            .fds
+            .iter()
+            .flatten()
+            .any(|descriptor| matches!(descriptor, FdKind::File(file) if file.node == node))
+    })
+}
+
+pub fn get_id(group: bool) -> Result<u64, u64> {
+    with_current(|process| {
+        let id = if group {
+            process.credentials.gid
+        } else {
+            process.credentials.uid
+        };
+        Ok(id.into())
+    })
+}
+
+pub fn change_ids(uid: u64, gid: u64) -> Result<u64, u64> {
+    let uid = u32::try_from(uid).map_err(|_| EINVAL)?;
+    let gid = u32::try_from(gid).map_err(|_| EINVAL)?;
+    with_current(|process| {
+        if process.credentials.uid != 0 {
+            return Err(EPERM);
+        }
+        process.credentials = Credentials { uid, gid };
+        Ok(0)
+    })
+}
+
+pub fn require_root() -> Result<(), u64> {
+    if get_id(false)? != 0 {
+        return Err(EPERM);
+    }
+    Ok(())
 }
 
 fn load_image(
     image: &ElfImage<'_>,
     address_space: &mut crate::mm::UserAddressSpace,
 ) -> Result<(), &'static str> {
-    if image.entry() >= USER_LIMIT {
-        return Err("ELF entry is outside userspace");
+    if !image.segments().iter().any(|segment| {
+        segment.executable
+            && image.entry() >= segment.virtual_address
+            && image.entry() - segment.virtual_address < segment.memory_size
+    }) {
+        return Err("ELF entry is outside executable segments");
     }
 
+    let mut mapped = 0;
     for segment in image.segments() {
+        if segment.writable && segment.executable {
+            return Err("writable executable ELF segment");
+        }
         if segment.memory_size == 0 {
             continue;
         }
@@ -452,6 +677,10 @@ fn load_image(
 
         let page_start = segment.virtual_address & !(PAGE_SIZE - 1);
         let page_end = align_up(segment_end, PAGE_SIZE).ok_or("ELF page range overflow")?;
+        mapped += page_end - page_start;
+        if mapped > 64 * 1024 * 1024 {
+            return Err("ELF mapped size exceeds process limit");
+        }
         let file_end = segment
             .virtual_address
             .checked_add(segment.file_data.len() as u64)

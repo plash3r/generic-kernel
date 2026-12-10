@@ -1,0 +1,29 @@
+[package]
+name = "generic-system"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+generic-uapi = { path = "../../crates/generic-uapi" }
+
+[[bin]]
+name = "generic-init"
+path = "src/bin/init.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "generic-shell"
+path = "src/bin/shell.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "generic-uapi-probe"
+path = "src/bin/probe.rs"
+required-features = ["smoke"]
+test = false
+bench = false
+
+[features]
+smoke = []

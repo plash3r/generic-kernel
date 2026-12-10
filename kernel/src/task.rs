@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{
     arch::global_asm,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -45,7 +45,10 @@ unsafe extern "C" {
 }
 
 pub type TaskId = u64;
-pub type TaskEntry = fn();
+enum TaskEntry {
+    Kernel(fn()),
+    Process(fn(u64), u64),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskState {
@@ -166,18 +169,30 @@ pub fn init() {
     );
 }
 
-pub fn spawn(name: &'static str, entry: TaskEntry) -> Option<TaskId> {
+pub fn spawn(name: &'static str, entry: fn()) -> Option<TaskId> {
+    spawn_entry(name, TaskEntry::Kernel(entry))
+}
+
+pub fn spawn_process(entry: fn(u64), pid: u64) -> Option<TaskId> {
+    spawn_entry("userspace", TaskEntry::Process(entry, pid))
+}
+
+fn spawn_entry(name: &'static str, entry: TaskEntry) -> Option<TaskId> {
     if !INITIALIZED.load(Ordering::SeqCst) {
         return None;
     }
 
-    let mut stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+    let mut stack = Vec::new();
+    stack.try_reserve_exact(STACK_WORDS).ok()?;
+    stack.resize(STACK_WORDS, 0u128);
+    let mut stack = stack.into_boxed_slice();
     let rsp = prepare_stack(&mut stack);
 
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut scheduler = SCHEDULER.lock();
         let id = scheduler.next_id;
         scheduler.next_id = scheduler.next_id.checked_add(1)?;
+        scheduler.tasks.try_reserve(1).ok()?;
         scheduler.tasks.push(Task {
             id,
             name,
@@ -247,6 +262,7 @@ pub fn yield_now() {
     unsafe {
         generic_context_switch(switch.old_rsp, switch.new_rsp);
     }
+    reap_exited();
 }
 
 pub fn sleep_ticks(ticks: u64) {
@@ -299,6 +315,22 @@ pub fn sleep_ticks(ticks: u64) {
     unsafe {
         generic_context_switch(switch.old_rsp, switch.new_rsp);
     }
+    reap_exited();
+}
+
+fn reap_exited() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        let current = scheduler.tasks[scheduler.current].id;
+        scheduler
+            .tasks
+            .retain(|task| !matches!(task.state, InternalState::Exited));
+        scheduler.current = scheduler
+            .tasks
+            .iter()
+            .position(|task| task.id == current)
+            .expect("running stack must belong to a live task");
+    });
 }
 
 pub fn stats() -> SchedulerStats {
@@ -375,14 +407,20 @@ fn prepare_stack(stack: &mut [u128]) -> u64 {
 }
 
 extern "C" fn task_trampoline() -> ! {
+    reap_exited();
     let entry = x86_64::instructions::interrupts::without_interrupts(|| {
-        let scheduler = SCHEDULER.lock();
-        scheduler.tasks[scheduler.current]
+        let mut scheduler = SCHEDULER.lock();
+        let current = scheduler.current;
+        scheduler.tasks[current]
             .entry
+            .take()
             .expect("kernel task missing entry point")
     });
 
-    entry();
+    match entry {
+        TaskEntry::Kernel(entry) => entry(),
+        TaskEntry::Process(entry, pid) => entry(pid),
+    }
     exit_current()
 }
 
@@ -390,31 +428,36 @@ fn exit_current() -> ! {
     let interrupts_enabled = x86_64::instructions::interrupts::are_enabled();
     x86_64::instructions::interrupts::disable();
 
-    let switch = {
-        let mut scheduler = SCHEDULER.lock();
-        scheduler.wake_sleepers(crate::arch::timer::ticks());
+    let switch = loop {
+        {
+            let mut scheduler = SCHEDULER.lock();
+            scheduler.wake_sleepers(crate::arch::timer::ticks());
 
-        let current = scheduler.current;
-        scheduler.tasks[current].state = InternalState::Exited;
+            let current = scheduler.current;
+            scheduler.tasks[current].state = InternalState::Exited;
 
-        let next = scheduler
-            .next_ready()
-            .expect("kernel task exited with no runnable successor");
-        scheduler.tasks[next].state = InternalState::Running;
-        scheduler.current = next;
-        scheduler.context_switches = scheduler.context_switches.saturating_add(1);
+            if let Some(next) = scheduler.next_ready() {
+                scheduler.tasks[next].state = InternalState::Running;
+                scheduler.current = next;
+                scheduler.context_switches = scheduler.context_switches.saturating_add(1);
 
-        let new_rsp = scheduler.tasks[next].rsp;
-        let old_rsp = &mut scheduler.tasks[current].rsp as *mut u64;
-        Switch { old_rsp, new_rsp }
+                let new_rsp = scheduler.tasks[next].rsp;
+                let old_rsp = &mut scheduler.tasks[current].rsp as *mut u64;
+                break Switch { old_rsp, new_rsp };
+            }
+        }
+        // Keep this stack until the next timer tick makes a sleeper runnable.
+        // STI/HLT is atomic with respect to the interrupt that wakes the CPU.
+        x86_64::instructions::interrupts::enable_and_hlt();
+        x86_64::instructions::interrupts::disable();
     };
 
     if interrupts_enabled {
         x86_64::instructions::interrupts::enable();
     }
 
-    // SAFETY: the exited context is retained but never scheduled again. The
-    // successor is a live scheduler-owned kernel stack.
+    // SAFETY: the successor runs on its own stack. It may reclaim this stack
+    // after the switch. An exited context is never resumed.
     unsafe {
         generic_context_switch(switch.old_rsp, switch.new_rsp);
     }

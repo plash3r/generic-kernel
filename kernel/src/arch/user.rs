@@ -4,20 +4,10 @@ use core::{
 };
 use x86_64::VirtAddr;
 
-pub const SYS_EXIT: u64 = 0;
-pub const SYS_TICKS: u64 = 1;
-pub const SYS_WRITE: u64 = 2;
-pub const SYS_DISPLAY_INFO: u64 = 3;
-pub const SYS_DISPLAY_PRESENT: u64 = 4;
-pub const SYS_INPUT_POLL: u64 = 5;
+use generic_uapi::*;
 
 const EXIT_SENTINEL: u64 = u64::MAX;
-pub const ENOSYS: u64 = u64::MAX - 1;
-const EBADF: u64 = u64::MAX - 2;
-const EFAULT: u64 = u64::MAX - 3;
-const E2BIG: u64 = u64::MAX - 4;
-const EINVAL: u64 = u64::MAX - 5;
-const ENODEV: u64 = u64::MAX - 6;
+const PAUSE_SENTINEL: u64 = (-8i64) as u64;
 const MAX_WRITE_BYTES: usize = 4096;
 const DISPLAY_INFO_BYTES: usize = 32;
 
@@ -67,7 +57,7 @@ struct UserContext {
 #[no_mangle]
 static mut GENERIC_USER_CONTEXT: *mut UserContext = core::ptr::null_mut();
 #[no_mangle]
-static mut GENERIC_USER_PREEMPTED: u8 = 0;
+static mut GENERIC_USER_EVENT: u8 = 0;
 #[no_mangle]
 static mut GENERIC_USER_KERNEL_RSP: u64 = 0;
 #[no_mangle]
@@ -119,14 +109,8 @@ generic_timer_entry:
 
     cld
     PUSH_USER_REGISTERS
-    mov rdi, [rip + GENERIC_USER_CONTEXT]
-    fxsave64 [rdi + {fx_offset}]
-    mov rsi, rsp
-    mov ecx, {frame_words}
-    rep movsq
-    mov byte ptr [rip + GENERIC_USER_PREEMPTED], 1
-    xor eax, eax
-    jmp .Lgeneric_return_to_kernel
+    mov byte ptr [rip + GENERIC_USER_EVENT], 1
+    jmp .Lgeneric_save_context
     .size generic_timer_entry, .-generic_timer_entry
 
     .global generic_int80_entry
@@ -144,6 +128,8 @@ generic_int80_entry:
 
     cmp rax, -1
     je .Lgeneric_user_exit
+    cmp rax, -8
+    je .Lgeneric_user_pause
 
     mov [rsp + 112], rax
 
@@ -164,6 +150,18 @@ generic_int80_entry:
     pop rbx
     pop rax
     iretq
+
+.Lgeneric_user_pause:
+    mov qword ptr [rsp + 112], 0
+    mov byte ptr [rip + GENERIC_USER_EVENT], 2
+.Lgeneric_save_context:
+    mov rdi, [rip + GENERIC_USER_CONTEXT]
+    fxsave64 [rdi + {fx_offset}]
+    mov rsi, rsp
+    mov ecx, {frame_words}
+    rep movsq
+    xor eax, eax
+    jmp .Lgeneric_return_to_kernel
 
 .Lgeneric_user_exit:
     mov rax, [rip + GENERIC_USER_EXIT_CODE]
@@ -234,7 +232,7 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
-pub fn enter(user_rip: u64, user_rsp: u64, mut on_tick: impl FnMut()) -> Exit {
+pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool)) -> Exit {
     let (cs, ss) = crate::arch::interrupts::user_selectors();
     let mut context = UserContext {
         frame: TrapFrame {
@@ -257,23 +255,23 @@ pub fn enter(user_rip: u64, user_rsp: u64, mut on_tick: impl FnMut()) -> Exit {
             // SAFETY: RIP, RSP and selectors are valid in the active private CR3.
             // Trap assembly uses these pointers only until this same CPU returns here.
             unsafe {
-                GENERIC_USER_PREEMPTED = 0;
+                GENERIC_USER_EVENT = 0;
                 let status = generic_enter_user(&mut context);
                 GENERIC_USER_KERNEL_RSP = 0;
                 GENERIC_USER_CONTEXT = core::ptr::null_mut();
-                if GENERIC_USER_PREEMPTED == 0 {
-                    Some(status)
-                } else {
+                let event = GENERIC_USER_EVENT;
+                if event == 1 {
                     crate::arch::timer::interrupt();
                     crate::arch::apic::eoi();
-                    None
                 }
+                (status, event)
             }
         });
-        if let Some(status) = event {
+        let (status, kind) = event;
+        if kind == 0 {
             break status;
         }
-        on_tick();
+        on_suspend(kind == 2);
     };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
@@ -326,9 +324,98 @@ extern "C" fn generic_syscall_dispatch(
             };
             match crate::process::write_current_fd(arg0, &data) {
                 Ok(written) => written as u64,
-                Err(_) => EBADF,
+                Err(error) => error,
             }
         }
+        SYS_READ | SYS_READDIR => {
+            let Ok(length) = usize::try_from(arg2) else {
+                return E2BIG;
+            };
+            if length > MAX_WRITE_BYTES {
+                return E2BIG;
+            }
+            if crate::mm::validate_user_range(arg1, length, true).is_err() {
+                return EFAULT;
+            }
+            let mut buffer = [0; MAX_WRITE_BYTES];
+            let result = if number == SYS_READ {
+                crate::process::read_fd(arg0, &mut buffer[..length])
+            } else {
+                crate::process::read_dir_fd(arg0, &mut buffer[..length])
+            };
+            match result {
+                Ok(count) => {
+                    if crate::mm::copy_to_user(arg1, &buffer[..count], MAX_WRITE_BYTES).is_err() {
+                        return EFAULT;
+                    }
+                    count as u64
+                }
+                Err(error) => error,
+            }
+        }
+        SYS_OPEN => match user_path(arg0, arg1) {
+            Ok(path) => crate::process::open_fd(&path, arg2).unwrap_or_else(|error| error),
+            Err(error) => error,
+        },
+        SYS_CLOSE => crate::process::close_fd(arg0).unwrap_or_else(|error| error),
+        SYS_DUP => crate::process::dup_fd(arg0).unwrap_or_else(|error| error),
+        SYS_SEEK => crate::process::seek_fd(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_KIND | SYS_MKDIR | SYS_REMOVE => {
+            let path = match user_path(arg0, arg1) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            if number == SYS_KIND {
+                return match crate::vfs::metadata(&path) {
+                    Ok(info) => match info.kind {
+                        kernel_core::vfs::NodeKind::File => 1,
+                        kernel_core::vfs::NodeKind::Directory => 2,
+                    },
+                    Err(error) => crate::process::fs_error(error),
+                };
+            }
+            if let Err(error) = crate::process::require_root() {
+                return error;
+            }
+            let result = if number == SYS_MKDIR {
+                crate::vfs::mkdir(&path)
+            } else {
+                crate::vfs::remove(&path)
+            };
+            result.map_or_else(crate::process::fs_error, |()| 0)
+        }
+        SYS_GET_ID => crate::process::get_id(arg0 != 0).unwrap_or_else(|error| error),
+        SYS_SET_IDS => crate::process::change_ids(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_POWER => {
+            if let Err(error) = crate::process::require_root() {
+                return error;
+            }
+            match arg0 {
+                0 => crate::arch::halt(),
+                1 => crate::arch::reboot(),
+                _ => EINVAL,
+            }
+        }
+        SYS_SPAWN => match user_path(arg0, arg1) {
+            Ok(path) => crate::process::spawn_child(&path).unwrap_or(ENOENT),
+            Err(error) => error,
+        },
+        SYS_WAIT => {
+            let Ok(parent) = crate::process::current_pid() else {
+                return ECHILD;
+            };
+            let (pid, exit) = match crate::process::wait_child(parent, arg0) {
+                Ok(Some(child)) => child,
+                Ok(None) => return EAGAIN,
+                Err(_) => return ECHILD,
+            };
+            if crate::mm::copy_to_user(arg1, &exit.status().to_le_bytes(), 8).is_err() {
+                return EFAULT;
+            }
+            crate::process::reap(parent, pid);
+            pid
+        }
+        SYS_PAUSE => PAUSE_SENTINEL,
         SYS_DISPLAY_INFO => {
             let Ok(length) = usize::try_from(arg1) else {
                 return EINVAL;
@@ -359,6 +446,9 @@ extern "C" fn generic_syscall_dispatch(
             0
         }
         SYS_DISPLAY_PRESENT => {
+            if let Err(error) = crate::process::require_root() {
+                return error;
+            }
             let Ok(length) = usize::try_from(arg1) else {
                 return EINVAL;
             };
@@ -369,6 +459,9 @@ extern "C" fn generic_syscall_dispatch(
             }
         }
         SYS_INPUT_POLL => {
+            if let Err(error) = crate::process::require_root() {
+                return error;
+            }
             let Ok(length) = usize::try_from(arg1) else {
                 return EINVAL;
             };
@@ -386,6 +479,19 @@ extern "C" fn generic_syscall_dispatch(
         }
         _ => ENOSYS,
     }
+}
+
+fn user_path(address: u64, size: u64) -> Result<alloc::string::String, u64> {
+    let len = usize::try_from(size).map_err(|_| E2BIG)?;
+    if len == 0 || len > 1024 {
+        return Err(EINVAL);
+    }
+    let bytes = crate::mm::copy_from_user(address, len, 1024).map_err(|_| EFAULT)?;
+    let path = alloc::string::String::from_utf8(bytes).map_err(|_| EINVAL)?;
+    if !path.starts_with('/') || path.contains('\0') {
+        return Err(EINVAL);
+    }
+    Ok(path)
 }
 
 fn write_u32(bytes: &mut [u8; DISPLAY_INFO_BYTES], offset: usize, value: u32) {

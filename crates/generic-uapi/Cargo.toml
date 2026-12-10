@@ -1,0 +1,4 @@
+[package]
+name = "generic-uapi"
+version.workspace = true
+edition.workspace = true

@@ -7,11 +7,14 @@
 extern crate alloc;
 
 mod arch;
+#[cfg(not(feature = "smoke"))]
+mod emergency;
 mod initramfs;
 mod mm;
 mod process;
 #[cfg(feature = "diagnostics")]
 mod recontrol;
+#[cfg(all(feature = "diagnostics", not(feature = "smoke")))]
 mod shell;
 mod task;
 mod vfs;
@@ -60,6 +63,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     // PS/2 event queues and start the first Generic system timer.
     arch::platform::init(info);
     task::init();
+    process::init();
 
     #[cfg(feature = "smoke")]
     task::smoke_test();
@@ -79,51 +83,39 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
         process::init_probe();
         process::fault_smoke_test();
         process::preemption_smoke_test();
+        process::uapi_smoke_test();
         x86_64::instructions::interrupts::int3();
         log!("[ok] breakpoint returned\n");
     }
     log!("GENERIC: READY\n");
 
-    #[cfg(not(feature = "smoke"))]
-    if arch::display::is_ready() {
-        match process::launch_graphical_shell() {
-            Ok(exit) => log!("[warn] userspace graphical shell exited with {}\n", exit),
-            Err(error) => log!("[warn] graphical shell unavailable: {}\n", error),
-        }
-    }
-
-    if let Some(framebuffer) = info.framebuffer.as_mut() {
-        let framebuffer_info = framebuffer.info();
-        log!(
-            "[ok] framebuffer {}x{} ready for console\n",
-            framebuffer_info.width,
-            framebuffer_info.height
-        );
-
-        #[cfg(feature = "smoke")]
-        {
+    #[cfg(feature = "smoke")]
+    {
+        if let Some(framebuffer) = info.framebuffer.as_mut() {
             let mut console = arch::framebuffer::Console::new(framebuffer);
             for byte in b"GENERIC framebuffer console smoke\n" {
                 console.write_byte(*byte);
             }
             log!("[ok] framebuffer console smoke\n");
-            arch::exit(true);
+        }
+        arch::exit(true);
+    }
+
+    #[cfg(not(feature = "smoke"))]
+    {
+        match process::supervise_init() {
+            Ok(exit) => log!("[warn] PID 1 exited with status {}\n", exit),
+            Err(error) => log!("[warn] PID 1 could not start: {}\n", error),
         }
 
-        #[cfg(not(feature = "smoke"))]
-        {
+        #[cfg(feature = "diagnostics")]
+        if let Some(framebuffer) = info.framebuffer.as_mut() {
             let console = arch::framebuffer::Console::new(framebuffer);
             shell::run(console);
         }
+
+        emergency::run()
     }
-
-    log!("[warn] no framebuffer supplied by bootloader\n");
-
-    #[cfg(feature = "smoke")]
-    arch::exit(true);
-
-    #[cfg(not(feature = "smoke"))]
-    arch::halt()
 }
 
 #[panic_handler]

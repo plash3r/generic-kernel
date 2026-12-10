@@ -47,6 +47,7 @@ pub enum VfsError {
     IsDirectory,
     DirectoryNotEmpty,
     RootImmutable,
+    Busy,
     AlreadyMounted,
     MountPointNotDirectory,
     OffsetOverflow,
@@ -67,6 +68,7 @@ impl fmt::Display for VfsError {
             Self::NotDirectory => "not a directory",
             Self::IsDirectory => "is a directory",
             Self::DirectoryNotEmpty => "directory not empty",
+            Self::Busy => "node is in use",
             Self::RootImmutable => "cannot remove filesystem root",
             Self::AlreadyMounted => "mount point already has a filesystem",
             Self::MountPointNotDirectory => "mount point is not a directory",
@@ -96,6 +98,13 @@ pub trait FileSystem: Send {
     fn write(&mut self, inode: Inode, offset: usize, data: &[u8]) -> Result<usize, VfsError>;
     fn truncate(&mut self, inode: Inode, len: usize) -> Result<(), VfsError>;
     fn remove(&mut self, parent: Inode, name: &str) -> Result<(), VfsError>;
+}
+
+/// An open node in a mounted filesystem. Mount table indices stay stable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenNode {
+    mount: usize,
+    inode: Inode,
 }
 
 struct Mount {
@@ -147,6 +156,55 @@ impl Vfs {
             .collect();
         mounts.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         mounts
+    }
+
+    pub fn open_node(&self, path: &str) -> Result<OpenNode, VfsError> {
+        let path = normalize_path("/", path)?;
+        let (mount, relative) = self.route(&path);
+        let inode = resolve_inode(&*self.mounts[mount].filesystem, &relative)?;
+        Ok(OpenNode { mount, inode })
+    }
+
+    pub fn read_node(
+        &self,
+        node: OpenNode,
+        offset: usize,
+        buffer: &mut [u8],
+    ) -> Result<usize, VfsError> {
+        self.mounts
+            .get(node.mount)
+            .ok_or(VfsError::NotFound)?
+            .filesystem
+            .read(node.inode, offset, buffer)
+    }
+
+    pub fn write_node(
+        &mut self,
+        node: OpenNode,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
+        self.mounts
+            .get_mut(node.mount)
+            .ok_or(VfsError::NotFound)?
+            .filesystem
+            .write(node.inode, offset, data)
+    }
+
+    pub fn node_metadata(&self, node: OpenNode) -> Result<Metadata, VfsError> {
+        self.mounts
+            .get(node.mount)
+            .ok_or(VfsError::NotFound)?
+            .filesystem
+            .metadata(node.inode)
+    }
+
+    pub fn node_entries(&self, node: OpenNode) -> Result<Vec<DirEntry>, VfsError> {
+        self.mounts
+            .get(node.mount)
+            .ok_or(VfsError::NotFound)?
+            .filesystem
+            .read_dir(node.inode)
     }
 
     pub fn metadata(&self, path: &str) -> Result<Metadata, VfsError> {
@@ -521,6 +579,9 @@ impl FileSystem for RamFs {
             .checked_add(data.len())
             .ok_or(VfsError::OffsetOverflow)?;
         if end > node.data.len() {
+            node.data
+                .try_reserve_exact(end - node.data.len())
+                .map_err(|_| VfsError::NoSpace)?;
             node.data.resize(end, 0);
         }
         node.data[offset..end].copy_from_slice(data);
@@ -532,6 +593,9 @@ impl FileSystem for RamFs {
         if node.kind == NodeKind::Directory {
             return Err(VfsError::IsDirectory);
         }
+        node.data
+            .try_reserve_exact(len.saturating_sub(node.data.len()))
+            .map_err(|_| VfsError::NoSpace)?;
         node.data.resize(len, 0);
         Ok(())
     }

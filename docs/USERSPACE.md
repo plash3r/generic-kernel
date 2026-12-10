@@ -1,34 +1,35 @@
-# Generic userspace ABI foundation
+# Generic userspace ABI
 
-Generic enters x86_64 userspace through DPL3 code/data selectors and uses
-interrupt vector `0x80` as the bootstrap syscall gate.
+On x86_64 the Generic ABI uses a DPL3 interrupt gate at vector `0x80`. Call
+numbers and results are in RAX. The first three arguments are in RDI, RSI and
+RDX. `crates/generic-uapi` publishes native ABI version 1, including its
+error values. The native call numbering is independent of Linux x86_64.
 
-Current syscall numbers:
+The first six calls retain their original numbers and data formats. They cover
+exit, ticks, write, display information and presentation, and input polling.
+The additional calls support serial and file reads, spawning an absolute
+static ELF path, waiting for a child, pausing until a scheduler tick, file
+descriptors, basic filesystem operations, UID/GID and power controls. Pointer
+ranges are validated against the current address space. The native wait call
+reaps a child after copying its status successfully, and PID 0 selects any
+child of the caller.
 
-    0  exit(status)
-    1  ticks()
-    2  write(fd, user_ptr, len)
-    3  display_info(user_ptr, size)
-    4  display_present(xrgb8888_ptr, bytes)
-    5  input_poll(user_ptr, size)
+Each scheduled process owns a private CR3 and user mappings. Timer
+interrupts save general registers, the hardware frame and x87/SSE state.
+The scheduler switches with the kernel address space active. The current
+single-CPU implementation uses the baseline FXSAVE format. Unhandled user
+exceptions end the process and report a signal-style wait status.
 
-The syscall number is passed in `RAX`. Arguments are passed in `RDI`, `RSI`
-and `RDX`; the return value is in `RAX`.
+During a normal boot, `/bin/init` is PID 1. It starts `/bin/generic-gui` when
+available and starts the serial `/bin/sh` when the graphical service is
+absent or exits. It reaps descendants and restarts the shell after exit.
+The emergency COM1 console handles init startup or exit failures. The debug
+image additionally provides the legacy framebuffer diagnostics as an init
+failure fallback.
 
-All pointer-bearing syscalls validate the complete range against the active
-process page tables. Copyout additionally requires writable USER_ACCESSIBLE
-pages.
-
-`write` currently accepts stdout/stderr descriptors and writes to COM1.
-`display_info` and `input_poll` use bounded copyout. `display_present`
-validates a full XRGB8888 user backbuffer and performs the native framebuffer
-conversion in the kernel without allocating a kernel-sized frame copy.
-
-The generated `/bin/init` ELF remains the short syscall/process smoke probe.
-A normal GUI-enabled build also packages `/bin/generic-gui`. It runs in a
-separate private CR3 with a larger userspace stack and remains in ring 3 as the
-interactive graphical shell.
-
-This ABI is still bootstrap-level. Next work is task-owned process context,
-blocking event waits, address-space teardown, VFS-backed descriptors, IPC and
-shared memory.
+File descriptors are dynamic and inherited by spawned children. Duplicates
+share an offset. An inode in use through a descriptor currently rejects
+unlink. UID/GID changes from root are supported, and device controls and
+filesystem mutation are restricted. Per-inode access modes, general signal
+delivery, fork/exec, a Linux stack/ELF personality and extended CPU state
+remain future work.
