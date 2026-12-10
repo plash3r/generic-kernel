@@ -13,7 +13,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo test --locked -p kernel-core -p generic-mkfs
-          python3 -m py_compile tools/x128.py tools/uefi_iso.py tools/initramfs.py scripts/run.py
+          python3 -m py_compile tools/x128.py tools/uefi_iso.py tools/initramfs.py tools/partition_fixture.py scripts/run.py
       - name: x128 reference boot
         run: |
           bash scripts/x128.sh smoke
@@ -52,6 +52,12 @@ jobs:
           bash scripts/storage.sh fixture 16M
           for pass in 1 2; do
             python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
+          done
+      - name: GPT and MBR storage smoke
+        run: |
+          for scheme in mbr gpt; do
+            python3 tools/partition_fixture.py "$scheme" build/generic-storage-fixture.img "build/storage-$scheme.img"
+            python3 scripts/run.py --smoke --storage-image "build/storage-$scheme.img" --expect-storage fixture
           done
       - name: Preserve unknown disks during normal boot
         run: |

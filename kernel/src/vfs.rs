@@ -1,7 +1,8 @@
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use kernel_core::{
     block::BlockDevice,
     genericfs::GenericFs,
+    partition::{discover, PartitionDevice},
     vfs::{
         normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, RamFs, Vfs, VfsError,
     },
@@ -13,7 +14,7 @@ static VFS: Mutex<Option<Vfs>> = Mutex::new(None);
 pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     let mut vfs = Vfs::new(Box::new(RamFs::new()));
 
-    for path in ["/bin", "/dev", "/etc", "/home", "/mnt", "/tmp"] {
+    for path in ["/bin", "/dev", "/etc", "/home", "/mnt", "/tmp", "/vol"] {
         vfs.create_dir(path)
             .unwrap_or_else(|error| panic!("failed to create {path}: {error}"));
     }
@@ -29,24 +30,7 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     verify_ramfs(&mut vfs);
 
     if let Some(device) = block_device {
-        let sectors = device.sector_count();
-        match GenericFs::mount(device).and_then(|fs| vfs.mount("/mnt", Box::new(fs))) {
-            Ok(()) => {
-                crate::log!("[ok] GenericFS mounted at /mnt: {} sectors\n", sectors);
-
-                #[cfg(feature = "smoke")]
-                {
-                    let expected = b"generic-storage-smoke-v1";
-                    let mut marker = [0; b"generic-storage-smoke-v1".len() + 1];
-                    if vfs.read("/mnt/.generic-smoke-fixture", 0, &mut marker) == Ok(expected.len())
-                        && &marker[..expected.len()] == expected
-                    {
-                        crate::log!("[ok] GenericFS read the storage fixture\n");
-                    }
-                }
-            }
-            Err(error) => crate::log!("[warn] storage skipped: {}\n", error),
-        }
+        mount_storage(&mut vfs, device);
     } else {
         crate::log!("[warn] no virtio block device; persistent /mnt not mounted\n");
     }
@@ -59,6 +43,62 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     let mut global = VFS.lock();
     assert!(global.is_none(), "VFS initialized twice");
     *global = Some(vfs);
+}
+
+fn mount_storage(vfs: &mut Vfs, device: Box<dyn BlockDevice>) {
+    match discover(&*device) {
+        Ok(None) => {
+            if let Err(error) = mount_volume(vfs, "/mnt", device) {
+                crate::log!("[warn] storage skipped: {}\n", error);
+            }
+        }
+        Ok(Some(partitions)) => {
+            let device: Arc<dyn BlockDevice> = Arc::from(device);
+            let mut mounted = false;
+            for partition in partitions {
+                let Ok(view) = PartitionDevice::new(Arc::clone(&device), partition) else {
+                    continue;
+                };
+                let path = if mounted {
+                    format!("/vol/{}", partition.number)
+                } else {
+                    String::from("/mnt")
+                };
+                if mount_volume(vfs, &path, Box::new(view)).is_ok() {
+                    mounted = true;
+                }
+            }
+            if !mounted {
+                crate::log!("[warn] storage skipped: no supported filesystem in partition table\n");
+            }
+        }
+        Err(error) => crate::log!(
+            "[warn] storage skipped: invalid partition table ({:?})\n",
+            error
+        ),
+    }
+}
+
+fn mount_volume(vfs: &mut Vfs, path: &str, device: Box<dyn BlockDevice>) -> Result<(), VfsError> {
+    let sectors = device.sector_count();
+    let filesystem = GenericFs::mount(device)?;
+    if path != "/mnt" {
+        vfs.create_dir(path)?;
+    }
+    vfs.mount(path, Box::new(filesystem))?;
+    crate::log!("[ok] GenericFS mounted at {}: {} sectors\n", path, sectors);
+
+    #[cfg(feature = "smoke")]
+    if path == "/mnt" {
+        let expected = b"generic-storage-smoke-v1";
+        let mut marker = [0; b"generic-storage-smoke-v1".len() + 1];
+        if vfs.read("/mnt/.generic-smoke-fixture", 0, &mut marker) == Ok(expected.len())
+            && &marker[..expected.len()] == expected
+        {
+            crate::log!("[ok] GenericFS read the storage fixture\n");
+        }
+    }
+    Ok(())
 }
 
 pub fn open(path: &str, create: bool, truncate: bool) -> Result<OpenNode, VfsError> {

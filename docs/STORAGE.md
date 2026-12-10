@@ -5,7 +5,7 @@ Generic now has a layered storage path:
 1. kernel_core::block::BlockDevice — synchronous 512-byte sector interface.
 2. x86_64 legacy virtio-blk PCI driver — DMA-backed queue with polling completion.
 3. GenericFS v1 — persistent filesystem backend implementing the VFS FileSystem trait.
-4. VFS mount table — GenericFS is mounted at /mnt when a supported block device exists.
+4. VFS mount table — GenericFS can be mounted from an entire device or a GPT/MBR partition. The first detected GenericFS volume is mounted at `/mnt`; subsequent volumes are mounted below `/vol` by partition number.
 5. initramfs — build-generated read-only boot payload unpacked into the root ramfs.
 
 ## GenericFS v1
@@ -81,7 +81,7 @@ can read it after two boots:
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
     python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
 
-CI also boots the normal image with blank and unknown writable disks attached
+CI also reads the same fixture from bounded MBR and GPT partitions. It boots the normal image with blank and unknown writable disks attached
 and compares their SHA-256 hashes before and after boot.
 
 ## Current limits

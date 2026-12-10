@@ -9,6 +9,7 @@ pub mod block;
 pub mod elf;
 pub mod genericfs;
 pub mod page_tables;
+pub mod partition;
 pub mod physical;
 pub mod psf;
 pub mod vfs;
