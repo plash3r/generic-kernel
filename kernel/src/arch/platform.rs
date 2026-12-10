@@ -12,7 +12,7 @@ pub fn init(info: &BootInfo) {
         .expect("ACPI MADT discovery failed");
     crate::arch::apic::init(&apic_info).expect("APIC/IOAPIC initialization failed");
     crate::arch::timer::init();
-    let _ = crate::arch::ps2::init();
+    let _ = crate::drivers::input::ps2::init();
 
     x86_64::instructions::interrupts::enable();
     crate::arch::timer::wait_ticks(3);

@@ -9,6 +9,7 @@ use kernel_core::{
 };
 use spin::Mutex;
 
+pub mod initramfs;
 mod virtual_fs;
 
 static VFS: Mutex<Option<Vfs>> = Mutex::new(None);
@@ -24,7 +25,7 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     }
 
     let initramfs_files =
-        crate::initramfs::unpack(archive, &mut vfs).expect("failed to unpack Generic initramfs");
+        self::initramfs::unpack(archive, &mut vfs).expect("failed to unpack Generic initramfs");
     crate::log!(
         "[ok] initramfs {} files loaded into root ramfs\n",
         initramfs_files

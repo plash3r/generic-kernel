@@ -17,8 +17,9 @@ Reference:
 
 Linux keeps architecture discovery and boot-specific work under arch/x86 while
 feeding generic kernel subsystems with normalized state. Generic follows the
-same boundary: x86 page-table mechanics, descriptor tables and hardware I/O
-live under kernel/src/arch, while allocation policy belongs outside arch.
+same boundary. The x86 page-table mechanics and descriptor tables live in
+`kernel/src/arch/`. Device drivers live in `kernel/src/drivers/` and allocation
+policy lives in `kernel/src/mm/`.
 
 ### Early physical memory
 

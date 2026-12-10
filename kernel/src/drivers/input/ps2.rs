@@ -1,4 +1,4 @@
-use crate::arch::mouse;
+use super::mouse;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use x86_64::instructions::port::Port;
 

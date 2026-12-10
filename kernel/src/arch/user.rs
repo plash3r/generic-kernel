@@ -4,13 +4,9 @@ use core::{
 };
 use x86_64::VirtAddr;
 
-use generic_uapi::*;
-
-const EXIT_SENTINEL: u64 = u64::MAX;
-const PAUSE_SENTINEL: u64 = (-8i64) as u64;
-const EXEC_SENTINEL: u64 = (-19i64) as u64;
-const MAX_WRITE_BYTES: usize = 4096;
-const DISPLAY_INFO_BYTES: usize = 32;
+const EXIT_SENTINEL: i64 = -1;
+const PAUSE_SENTINEL: i64 = -8;
+const EXEC_SENTINEL: i64 = -19;
 
 static LAST_CPL: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
@@ -134,11 +130,11 @@ generic_int80_entry:
     mov r8, [rsp + 128]
     call generic_syscall_dispatch
 
-    cmp rax, -1
+    cmp rax, {exit_sentinel}
     je .Lgeneric_user_exit
-    cmp rax, -8
+    cmp rax, {pause_sentinel}
     je .Lgeneric_user_pause
-    cmp rax, -19
+    cmp rax, {exec_sentinel}
     je .Lgeneric_user_exec
 
     mov [rsp + 112], rax
@@ -198,6 +194,9 @@ generic_abort_user:
     ret
     .size generic_abort_user, .-generic_abort_user
 "#,
+    exit_sentinel = const EXIT_SENTINEL,
+    pause_sentinel = const PAUSE_SENTINEL,
+    exec_sentinel = const EXEC_SENTINEL,
     fx_offset = const core::mem::offset_of!(UserContext, fx_state),
     frame_words = const core::mem::size_of::<TrapFrame>() / 8,
 );
@@ -327,237 +326,17 @@ extern "C" fn generic_syscall_dispatch(
     arg2: u64,
     caller_cs: u64,
 ) -> u64 {
+    use crate::syscall::{self, Outcome};
+
     LAST_CPL.store(caller_cs & 3, Ordering::SeqCst);
-
-    match number {
-        SYS_EXIT => {
-            // SAFETY: syscall entry is an interrupt gate, so interrupts are
-            // masked while this single-CPU bootstrap syscall path updates it.
-            unsafe {
-                GENERIC_USER_EXIT_CODE = arg0;
-            }
-            EXIT_SENTINEL
+    match syscall::dispatch(number, arg0, arg1, arg2) {
+        Outcome::Return(value) => value,
+        Outcome::Exit(status) => {
+            // SAFETY: the syscall interrupt gate masks interrupts on this CPU.
+            unsafe { GENERIC_USER_EXIT_CODE = status };
+            EXIT_SENTINEL as u64
         }
-        SYS_TICKS => crate::arch::timer::ticks(),
-        SYS_WRITE => {
-            let Ok(length) = usize::try_from(arg2) else {
-                return E2BIG;
-            };
-            let data = match crate::mm::copy_from_user(arg1, length, MAX_WRITE_BYTES) {
-                Ok(data) => data,
-                Err("userspace buffer exceeds syscall limit") => return E2BIG,
-                Err(_) => return EFAULT,
-            };
-            match crate::process::write_current_fd(arg0, &data) {
-                Ok(written) => written as u64,
-                Err(error) => error,
-            }
-        }
-        SYS_READ | SYS_READDIR => {
-            let Ok(length) = usize::try_from(arg2) else {
-                return E2BIG;
-            };
-            if length > MAX_WRITE_BYTES {
-                return E2BIG;
-            }
-            if crate::mm::validate_user_range(arg1, length, true).is_err() {
-                return EFAULT;
-            }
-            let mut buffer = [0; MAX_WRITE_BYTES];
-            let result = if number == SYS_READ {
-                crate::process::read_fd(arg0, &mut buffer[..length])
-            } else {
-                crate::process::read_dir_fd(arg0, &mut buffer[..length])
-            };
-            match result {
-                Ok(count) => {
-                    if crate::mm::copy_to_user(arg1, &buffer[..count], MAX_WRITE_BYTES).is_err() {
-                        return EFAULT;
-                    }
-                    count as u64
-                }
-                Err(error) => error,
-            }
-        }
-        SYS_OPEN => match user_path(arg0, arg1) {
-            Ok(path) => crate::process::open_fd(&path, arg2).unwrap_or_else(|error| error),
-            Err(error) => error,
-        },
-        SYS_CLOSE => crate::process::close_fd(arg0).unwrap_or_else(|error| error),
-        SYS_DUP => crate::process::dup_fd(arg0).unwrap_or_else(|error| error),
-        SYS_SEEK => crate::process::seek_fd(arg0, arg1).unwrap_or_else(|error| error),
-        SYS_KIND | SYS_MKDIR | SYS_REMOVE => {
-            let path = match user_path(arg0, arg1) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
-            if number == SYS_KIND {
-                return match crate::vfs::metadata(&path) {
-                    Ok(info) => match info.kind {
-                        kernel_core::vfs::NodeKind::File => 1,
-                        kernel_core::vfs::NodeKind::Directory => 2,
-                    },
-                    Err(error) => crate::process::fs_error(error),
-                };
-            }
-            if let Err(error) = crate::process::require_root() {
-                return error;
-            }
-            let result = if number == SYS_MKDIR {
-                crate::vfs::mkdir(&path)
-            } else {
-                crate::vfs::remove(&path)
-            };
-            result.map_or_else(crate::process::fs_error, |()| 0)
-        }
-        SYS_GET_ID => crate::process::get_id(arg0 != 0).unwrap_or_else(|error| error),
-        SYS_SET_IDS => crate::process::change_ids(arg0, arg1).unwrap_or_else(|error| error),
-        SYS_MMAP | SYS_MUNMAP | SYS_MPROTECT | SYS_BRK => {
-            crate::process::with_vm(|space| match number {
-                SYS_MMAP => space.mmap(arg0, arg1, arg2),
-                SYS_MUNMAP => space.munmap(arg0, arg1),
-                SYS_MPROTECT => space.mprotect(arg0, arg1, arg2),
-                _ => space.brk(arg0),
-            })
-            .unwrap_or_else(|error| error)
-        }
-        SYS_PIPE => {
-            if crate::mm::validate_user_range(arg0, 16, true).is_err() {
-                return EFAULT;
-            }
-            let [reader, writer] = match crate::process::pipe() {
-                Ok(pair) => pair,
-                Err(error) => return error,
-            };
-            let mut pair = [0; 16];
-            pair[..8].copy_from_slice(&reader.to_le_bytes());
-            pair[8..].copy_from_slice(&writer.to_le_bytes());
-            if crate::mm::copy_to_user(arg0, &pair, 16).is_err() {
-                let _ = crate::process::close_fd(reader);
-                let _ = crate::process::close_fd(writer);
-                return EFAULT;
-            }
-            0
-        }
-        SYS_KILL => crate::process::send_signal(arg0, arg1).unwrap_or_else(|error| error),
-        SYS_POWER => {
-            if let Err(error) = crate::process::require_root() {
-                return error;
-            }
-            match arg0 {
-                0 => crate::arch::halt(),
-                1 => crate::arch::reboot(),
-                _ => EINVAL,
-            }
-        }
-        SYS_SPAWN => match user_path(arg0, arg1) {
-            Ok(path) => crate::process::spawn_child(&path).unwrap_or(ENOENT),
-            Err(error) => error,
-        },
-        SYS_EXEC => {
-            let path = match user_path(arg0, arg1) {
-                Ok(path) => path,
-                Err(error) => return error,
-            };
-            match crate::process::queue_exec(path) {
-                Ok(()) => EXEC_SENTINEL,
-                Err(error) => error,
-            }
-        }
-        SYS_WAIT => {
-            let Ok(parent) = crate::process::current_pid() else {
-                return ECHILD;
-            };
-            let (pid, exit) = match crate::process::wait_child(parent, arg0) {
-                Ok(Some(child)) => child,
-                Ok(None) => return EAGAIN,
-                Err(_) => return ECHILD,
-            };
-            if crate::mm::copy_to_user(arg1, &exit.status().to_le_bytes(), 8).is_err() {
-                return EFAULT;
-            }
-            crate::process::reap(parent, pid);
-            pid
-        }
-        SYS_PAUSE => PAUSE_SENTINEL,
-        SYS_DISPLAY_INFO => {
-            let Ok(length) = usize::try_from(arg1) else {
-                return EINVAL;
-            };
-            if length < DISPLAY_INFO_BYTES {
-                return EINVAL;
-            }
-            let Some(info) = crate::arch::display::info() else {
-                return ENODEV;
-            };
-            let Ok(width) = u32::try_from(info.width) else {
-                return EINVAL;
-            };
-            let Ok(height) = u32::try_from(info.height) else {
-                return EINVAL;
-            };
-            let mut bytes = [0u8; DISPLAY_INFO_BYTES];
-            write_u32(&mut bytes, 0, crate::arch::display::ABI_VERSION);
-            write_u32(&mut bytes, 4, width);
-            write_u32(&mut bytes, 8, height);
-            write_u32(&mut bytes, 12, width);
-            write_u32(&mut bytes, 16, 4);
-            write_u32(&mut bytes, 20, crate::arch::display::SOURCE_FORMAT_XRGB8888);
-            write_u32(&mut bytes, 24, info.native_pixel_format);
-            if crate::mm::copy_to_user(arg0, &bytes, DISPLAY_INFO_BYTES).is_err() {
-                return EFAULT;
-            }
-            0
-        }
-        SYS_DISPLAY_PRESENT => {
-            if let Err(error) = crate::process::require_root() {
-                return error;
-            }
-            let Ok(length) = usize::try_from(arg1) else {
-                return EINVAL;
-            };
-            match crate::arch::display::present_xrgb8888(arg0, length) {
-                Ok(()) => 0,
-                Err("invalid userspace read buffer") => EFAULT,
-                Err(_) => EINVAL,
-            }
-        }
-        SYS_INPUT_POLL => {
-            if let Err(error) = crate::process::require_root() {
-                return error;
-            }
-            let Ok(length) = usize::try_from(arg1) else {
-                return EINVAL;
-            };
-            if length < crate::arch::input::PACKET_BYTES {
-                return EINVAL;
-            }
-            let Some(packet) = crate::arch::input::poll() else {
-                return 0;
-            };
-            let bytes = packet.encode();
-            if crate::mm::copy_to_user(arg0, &bytes, crate::arch::input::PACKET_BYTES).is_err() {
-                return EFAULT;
-            }
-            1
-        }
-        _ => ENOSYS,
+        Outcome::Pause => PAUSE_SENTINEL as u64,
+        Outcome::ReplaceImage => EXEC_SENTINEL as u64,
     }
-}
-
-fn user_path(address: u64, size: u64) -> Result<alloc::string::String, u64> {
-    let len = usize::try_from(size).map_err(|_| E2BIG)?;
-    if len == 0 || len > 1024 {
-        return Err(EINVAL);
-    }
-    let bytes = crate::mm::copy_from_user(address, len, 1024).map_err(|_| EFAULT)?;
-    let path = alloc::string::String::from_utf8(bytes).map_err(|_| EINVAL)?;
-    if !path.starts_with('/') || path.contains('\0') {
-        return Err(EINVAL);
-    }
-    Ok(path)
-}
-
-fn write_u32(bytes: &mut [u8; DISPLAY_INFO_BYTES], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }

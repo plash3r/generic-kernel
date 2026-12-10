@@ -21,7 +21,7 @@ pub fn init() {
 
 pub fn interrupt() {
     let tick = TICKS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-    crate::task::on_timer_tick(tick);
+    crate::sched::on_timer_tick(tick);
 }
 
 pub fn ticks() -> u64 {

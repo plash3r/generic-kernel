@@ -26,7 +26,7 @@ iso="build/${stem}.iso"
 
 cargo run --locked -p generic-image --release -- uefi "$kernel" "$ramdisk" "$uefi"
 cargo run --locked -p generic-image --release -- bios "$kernel" "$ramdisk" "$bios"
-nasm -f bin arch/x86/eltorito_chain.asm -o "$chain"
+nasm -f bin arch/x86_64/eltorito_chain.asm -o "$chain"
 python3 tools/uefi_iso.py "$uefi" "$bios" "$chain" "$iso"
 
 echo "Generic hybrid BIOS + UEFI ISO: $iso"

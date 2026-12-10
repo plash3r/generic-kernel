@@ -7,18 +7,20 @@
 extern crate alloc;
 
 mod arch;
+mod drivers;
 #[cfg(not(feature = "smoke"))]
 mod emergency;
-mod initramfs;
+mod fs;
+mod ipc;
 mod mm;
-mod pipe;
 mod process;
 #[cfg(feature = "diagnostics")]
 mod recontrol;
+mod sched;
+mod security;
 #[cfg(all(feature = "diagnostics", not(feature = "smoke")))]
 mod shell;
-mod task;
-mod vfs;
+mod syscall;
 
 use bootloader_api::{config::Mapping, BootInfo, BootloaderConfig};
 
@@ -48,7 +50,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     // mm owns the PMM/heap policy, arch::memory owns active page-table access.
     mm::init(info);
 
-    let block_device = match arch::virtio_blk::VirtioBlock::probe() {
+    let block_device = match drivers::block::virtio_blk::VirtioBlock::probe() {
         Ok(Some(device)) => Some(alloc::boxed::Box::new(device)
             as alloc::boxed::Box<dyn kernel_core::block::BlockDevice>),
         Ok(None) => None,
@@ -57,21 +59,21 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
             None
         }
     };
-    let archive = initramfs::boot_archive(info).expect("missing or invalid boot ramdisk");
-    vfs::init(block_device, archive);
+    let archive = fs::initramfs::boot_archive(info).expect("missing or invalid boot ramdisk");
+    fs::init(block_device, archive);
 
     // Discover ACPI interrupt topology, install xAPIC/IOAPIC routing, initialize
     // PS/2 event queues and start the first Generic system timer.
     arch::platform::init(info);
-    task::init();
+    sched::init();
     process::init();
 
     #[cfg(feature = "smoke")]
-    task::smoke_test();
+    sched::smoke_test();
 
     if let Some(framebuffer) = info.framebuffer.as_mut() {
         let framebuffer_info = framebuffer.info();
-        arch::display::init(framebuffer);
+        drivers::gpu::display::init(framebuffer);
         log!(
             "[ok] display ABI bridge {}x{} XRGB8888 userspace present\n",
             framebuffer_info.width,
@@ -93,7 +95,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "smoke")]
     {
         if let Some(framebuffer) = info.framebuffer.as_mut() {
-            let mut console = arch::framebuffer::Console::new(framebuffer);
+            let mut console = drivers::gpu::framebuffer::Console::new(framebuffer);
             for byte in b"GENERIC framebuffer console smoke\n" {
                 console.write_byte(*byte);
             }
@@ -111,7 +113,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
 
         #[cfg(feature = "diagnostics")]
         if let Some(framebuffer) = info.framebuffer.as_mut() {
-            let console = arch::framebuffer::Console::new(framebuffer);
+            let console = drivers::gpu::framebuffer::Console::new(framebuffer);
             shell::run(console);
         }
 

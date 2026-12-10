@@ -127,13 +127,13 @@ extern "x86-interrupt" fn generic_kernel_timer_interrupt(_frame: InterruptStackF
 }
 
 extern "x86-interrupt" fn keyboard_interrupt(_frame: InterruptStackFrame) {
-    crate::arch::keyboard::interrupt();
+    crate::drivers::input::keyboard::interrupt();
     crate::arch::apic::eoi();
 }
 
 extern "x86-interrupt" fn mouse_interrupt(_frame: InterruptStackFrame) {
-    if let Some(byte) = crate::arch::ps2::read_interrupt_data(true) {
-        crate::arch::mouse::interrupt_byte(byte);
+    if let Some(byte) = crate::drivers::input::ps2::read_interrupt_data(true) {
+        crate::drivers::input::mouse::interrupt_byte(byte);
     }
     crate::arch::apic::eoi();
 }

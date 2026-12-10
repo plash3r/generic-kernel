@@ -1,6 +1,10 @@
+pub mod keyboard;
+pub mod mouse;
+pub mod ps2;
+
 use spin::Mutex;
 
-use crate::arch::keyboard::{Key, Keyboard};
+use self::keyboard::{Key, Keyboard};
 
 pub const PACKET_BYTES: usize = 24;
 pub const INPUT_KEY: u32 = 1;
@@ -43,7 +47,7 @@ static KEYBOARD: Mutex<Keyboard> = Mutex::new(Keyboard::new());
 
 pub fn drain() {
     KEYBOARD.lock().drain();
-    crate::arch::mouse::drain();
+    mouse::drain();
 }
 
 pub fn poll() -> Option<InputPacket> {
@@ -56,7 +60,7 @@ pub fn poll() -> Option<InputPacket> {
         });
     }
 
-    crate::arch::mouse::poll_event().map(|event| InputPacket {
+    mouse::poll_event().map(|event| InputPacket {
         kind: INPUT_MOUSE,
         x: event.dx as i32,
         y: event.dy as i32,

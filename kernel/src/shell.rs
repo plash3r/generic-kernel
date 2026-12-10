@@ -1,6 +1,6 @@
-use crate::arch::{
-    framebuffer::{Console, FontPreset},
-    keyboard::{Key, Keyboard},
+use crate::drivers::{
+    gpu::framebuffer::{Console, FontPreset},
+    input::keyboard::{Key, Keyboard},
 };
 use alloc::string::String;
 use core::fmt::{self, Write};
@@ -47,7 +47,7 @@ pub fn run(mut console: Console<'_>) -> ! {
 
         let input = core::str::from_utf8(&line[..len]).unwrap_or("");
         execute(&mut console, &mut cwd, input);
-        crate::task::checkpoint();
+        crate::sched::checkpoint();
     }
 }
 
@@ -242,7 +242,7 @@ fn kernel_help(console: &mut Console<'_>) {
 fn kernel_status(console: &mut Console<'_>) {
     let stats = crate::mm::stats();
     let (font_width, font_height) = console.font_dimensions();
-    let mounts = crate::vfs::mounts();
+    let mounts = crate::fs::mounts();
 
     let _ = writeln!(console, "Generic OS kernel 0.1.0 x86_64");
     let _ = writeln!(
@@ -267,7 +267,7 @@ fn kernel_status(console: &mut Console<'_>) {
         stats.physical_free / (1024 * 1024),
         stats.heap_free / 1024
     );
-    let scheduler = crate::task::stats();
+    let scheduler = crate::sched::stats();
     let _ = writeln!(
         console,
         "Tasks: {} total, {} running, {} sleeping, {} switches",
@@ -368,7 +368,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         summary.fail(console, format_args!("system timer is not advancing"));
     }
 
-    let scheduler = crate::task::stats();
+    let scheduler = crate::sched::stats();
     if scheduler.initialized && scheduler.total >= 2 && scheduler.context_switches > 0 {
         summary.ok(
             console,
@@ -402,7 +402,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         );
     }
 
-    match crate::arch::ps2::diagnostics() {
+    match crate::drivers::input::ps2::diagnostics() {
         Some(input) if input.keyboard && input.mouse => {
             summary.ok(
                 console,
@@ -494,7 +494,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         );
     }
 
-    match crate::vfs::metadata("/") {
+    match crate::fs::metadata("/") {
         Ok(metadata) if metadata.kind == NodeKind::Directory => {
             summary.ok(console, format_args!("VFS root is mounted and accessible"));
         }
@@ -502,7 +502,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         Err(error) => summary.fail(console, format_args!("VFS root lookup failed: {error}")),
     }
 
-    match crate::vfs::read_file("/etc/issue") {
+    match crate::fs::read_file("/etc/issue") {
         Ok(data) if !data.is_empty() => {
             summary.ok(
                 console,
@@ -519,7 +519,7 @@ fn kernel_diagnostics(console: &mut Console<'_>) {
         ),
     }
 
-    let mounts = crate::vfs::mounts();
+    let mounts = crate::fs::mounts();
     if mounts
         .iter()
         .any(|mount| mount.path == "/" && mount.filesystem == "ramfs")
@@ -642,11 +642,11 @@ fn font(console: &mut Console<'_>, cwd: &str, args: &str) {
             return;
         }
 
-        let path = match crate::vfs::canonicalize(cwd, value) {
+        let path = match crate::fs::canonicalize(cwd, value) {
             Ok(path) => path,
             Err(error) => return vfs_error(console, "font", error),
         };
-        let metadata = match crate::vfs::metadata(&path) {
+        let metadata = match crate::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => return vfs_error(console, "font", error),
         };
@@ -663,7 +663,7 @@ fn font(console: &mut Console<'_>, cwd: &str, args: &str) {
             return;
         }
 
-        let data = match crate::vfs::read_file(&path) {
+        let data = match crate::fs::read_file(&path) {
             Ok(data) => data,
             Err(error) => return vfs_error(console, "font", error),
         };
@@ -734,18 +734,18 @@ fn processes(console: &mut Console<'_>) {
 }
 
 fn tasks(console: &mut Console<'_>) {
-    let stats = crate::task::stats();
+    let stats = crate::sched::stats();
     let _ = writeln!(
         console,
         "Scheduler: {} task(s), {} context switches, heartbeat={}",
         stats.total, stats.context_switches, stats.heartbeat
     );
-    for task in crate::task::tasks() {
+    for task in crate::sched::tasks() {
         let state = match task.state {
-            crate::task::TaskState::Running => "running",
-            crate::task::TaskState::Ready => "ready",
-            crate::task::TaskState::Sleeping => "sleeping",
-            crate::task::TaskState::Exited => "exited",
+            crate::sched::TaskState::Running => "running",
+            crate::sched::TaskState::Ready => "ready",
+            crate::sched::TaskState::Sleeping => "sleeping",
+            crate::sched::TaskState::Exited => "exited",
         };
         match task.wake_tick {
             Some(tick) => {
@@ -781,12 +781,12 @@ fn memory(console: &mut Console<'_>) {
 
 fn change_directory(console: &mut Console<'_>, cwd: &mut String, args: &str) {
     let target = if args.is_empty() { "/" } else { args };
-    let path = match crate::vfs::canonicalize(cwd, target) {
+    let path = match crate::fs::canonicalize(cwd, target) {
         Ok(path) => path,
         Err(error) => return vfs_error(console, "cd", error),
     };
 
-    match crate::vfs::metadata(&path) {
+    match crate::fs::metadata(&path) {
         Ok(metadata) if metadata.kind == NodeKind::Directory => *cwd = path,
         Ok(_) => {
             let _ = writeln!(console, "cd: not a directory");
@@ -797,12 +797,12 @@ fn change_directory(console: &mut Console<'_>, cwd: &mut String, args: &str) {
 
 fn list_directory(console: &mut Console<'_>, cwd: &str, args: &str) {
     let target = if args.is_empty() { cwd } else { args };
-    let path = match crate::vfs::canonicalize(cwd, target) {
+    let path = match crate::fs::canonicalize(cwd, target) {
         Ok(path) => path,
         Err(error) => return vfs_error(console, "ls", error),
     };
 
-    match crate::vfs::read_dir(&path) {
+    match crate::fs::read_dir(&path) {
         Ok(entries) => {
             for entry in entries {
                 match entry.metadata.kind {
@@ -824,7 +824,7 @@ fn cat_file(console: &mut Console<'_>, cwd: &str, args: &str) {
         return;
     };
 
-    match crate::vfs::read_file(&path) {
+    match crate::fs::read_file(&path) {
         Ok(data) => {
             let text = String::from_utf8_lossy(&data);
             let _ = write!(console, "{text}");
@@ -840,7 +840,7 @@ fn touch(console: &mut Console<'_>, cwd: &str, args: &str) {
     let Some(path) = required_path(console, cwd, "touch", args) else {
         return;
     };
-    if let Err(error) = crate::vfs::touch(&path) {
+    if let Err(error) = crate::fs::touch(&path) {
         vfs_error(console, "touch", error);
     }
 }
@@ -849,7 +849,7 @@ fn mkdir(console: &mut Console<'_>, cwd: &str, args: &str) {
     let Some(path) = required_path(console, cwd, "mkdir", args) else {
         return;
     };
-    if let Err(error) = crate::vfs::mkdir(&path) {
+    if let Err(error) = crate::fs::mkdir(&path) {
         vfs_error(console, "mkdir", error);
     }
 }
@@ -858,7 +858,7 @@ fn remove(console: &mut Console<'_>, cwd: &str, args: &str) {
     let Some(path) = required_path(console, cwd, "rm", args) else {
         return;
     };
-    if let Err(error) = crate::vfs::remove(&path) {
+    if let Err(error) = crate::fs::remove(&path) {
         vfs_error(console, "rm", error);
     }
 }
@@ -879,12 +879,12 @@ fn write_file(console: &mut Console<'_>, cwd: &str, args: &str, append: bool) {
         .map(|(path, text)| (path, text))
         .unwrap_or((args, ""));
 
-    let path = match crate::vfs::canonicalize(cwd, raw_path) {
+    let path = match crate::fs::canonicalize(cwd, raw_path) {
         Ok(path) => path,
         Err(error) => return vfs_error(console, if append { "append" } else { "write" }, error),
     };
 
-    if let Err(error) = crate::vfs::write_file(&path, text.as_bytes(), append) {
+    if let Err(error) = crate::fs::write_file(&path, text.as_bytes(), append) {
         vfs_error(console, if append { "append" } else { "write" }, error);
     }
 }
@@ -894,7 +894,7 @@ fn stat(console: &mut Console<'_>, cwd: &str, args: &str) {
         return;
     };
 
-    match crate::vfs::metadata(&path) {
+    match crate::fs::metadata(&path) {
         Ok(metadata) => {
             let kind = match metadata.kind {
                 NodeKind::File => "file",
@@ -911,7 +911,7 @@ fn stat(console: &mut Console<'_>, cwd: &str, args: &str) {
 }
 
 fn mounts(console: &mut Console<'_>) {
-    for mount in crate::vfs::mounts() {
+    for mount in crate::fs::mounts() {
         let _ = writeln!(console, "{} on {}", mount.filesystem, mount.path);
     }
 }
@@ -928,7 +928,7 @@ fn required_path(
         return None;
     }
 
-    match crate::vfs::canonicalize(cwd, raw) {
+    match crate::fs::canonicalize(cwd, raw) {
         Ok(path) => Some(path),
         Err(error) => {
             vfs_error(console, command, error);

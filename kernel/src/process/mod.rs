@@ -1,4 +1,5 @@
 use crate::arch::user::{Execution, Exit};
+use crate::security::Credentials;
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use generic_uapi::*;
@@ -27,20 +28,14 @@ enum FdKind {
     Stdout,
     Stderr,
     File(Arc<OpenFile>),
-    PipeReader(Arc<crate::pipe::Endpoint>),
-    PipeWriter(Arc<crate::pipe::Endpoint>),
+    PipeReader(Arc<crate::ipc::pipe::Endpoint>),
+    PipeWriter(Arc<crate::ipc::pipe::Endpoint>),
 }
 
 struct OpenFile {
     node: OpenNode,
     offset: Mutex<usize>,
     flags: u64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Credentials {
-    uid: u32,
-    gid: u32,
 }
 
 struct Process {
@@ -108,7 +103,7 @@ pub fn supervise_init() -> Result<u64, &'static str> {
             reap(0, pid);
             return Ok(exit.status());
         }
-        crate::task::sleep_ticks(1);
+        crate::sched::sleep_ticks(1);
     }
 }
 
@@ -127,7 +122,7 @@ pub fn init_probe() {
             crate::arch::timer::ticks() < deadline,
             "scheduled init did not exit"
         );
-        crate::task::sleep_ticks(1);
+        crate::sched::sleep_ticks(1);
     };
     assert!(matches!(exit, Exit::Status(1..)));
     assert_eq!(crate::mm::stats().physical_free, physical_before);
@@ -180,7 +175,7 @@ fn run_process(pid: u64) {
             )
         };
         if is_gui {
-            crate::arch::input::drain();
+            crate::drivers::input::drain();
             crate::log!(
                 "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
                 pid,
@@ -228,7 +223,7 @@ fn run_process(pid: u64) {
 
 fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), &'static str> {
     let pid = create_process(parent, path, stack_pages)?;
-    if let Some(task) = crate::task::spawn_process(run_process, pid) {
+    if let Some(task) = crate::sched::spawn_process(run_process, pid) {
         return Ok((pid, task));
     }
 
@@ -305,7 +300,7 @@ pub fn fault_smoke_test() {
 #[cfg(feature = "smoke")]
 mod preemption_smoke {
     use super::*;
-    use crate::arch::user::{Execution, Exit};
+    use crate::arch::user::Exit;
 
     static LONG_STARTED: AtomicBool = AtomicBool::new(false);
     static LONG_DONE: AtomicBool = AtomicBool::new(false);
@@ -325,15 +320,15 @@ mod preemption_smoke {
     }
 
     pub fn run() {
-        crate::task::spawn("smoke/user-long", long).expect("long user task");
-        crate::task::spawn("smoke/user-short", short).expect("short user task");
+        crate::sched::spawn("smoke/user-long", long).expect("long user task");
+        crate::sched::spawn("smoke/user-short", short).expect("short user task");
         let deadline = crate::arch::timer::ticks() + 5 * crate::arch::timer::HZ;
         while !LONG_DONE.load(Ordering::SeqCst) {
             assert!(
                 crate::arch::timer::ticks() < deadline,
                 "user preemption timed out"
             );
-            crate::task::sleep_ticks(1);
+            crate::sched::sleep_ticks(1);
         }
         crate::log!("[ok] timer preempted ring 3 and preserved registers and SSE\n");
     }
@@ -364,7 +359,7 @@ struct Program {
 
 fn prepare_program(name: String, stack_pages: u64) -> Result<Program, &'static str> {
     let bytes =
-        crate::vfs::read_executable(&name).map_err(|_| "could not read userspace program")?;
+        crate::fs::read_executable(&name).map_err(|_| "could not read userspace program")?;
     let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
     let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
     load_image(&image, &mut address_space)?;
@@ -449,9 +444,9 @@ fn run_user(
     let exit = crate::arch::user::enter(entry, stack_top, |requested| {
         activate(0, kernel);
         if requested {
-            crate::task::sleep_ticks(1);
+            crate::sched::sleep_ticks(1);
         } else {
-            crate::task::checkpoint();
+            crate::sched::checkpoint();
         }
         let signal = take_signal(pid);
         if signal.is_none() {
@@ -576,7 +571,7 @@ pub fn open_fd(path: &str, flags: u64) -> Result<u64, u64> {
         }
         Ok(())
     })?;
-    let node = crate::vfs::open(path, flags & OPEN_CREATE != 0, flags & OPEN_TRUNCATE != 0)
+    let node = crate::fs::open(path, flags & OPEN_CREATE != 0, flags & OPEN_TRUNCATE != 0)
         .map_err(fs_error)?;
     let file = FdKind::File(Arc::new(OpenFile {
         node,
@@ -627,7 +622,7 @@ pub fn read_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
                 return Err(EBADF);
             }
             let mut offset = file.offset.lock();
-            let count = crate::vfs::read_node(file.node, *offset, buffer).map_err(fs_error)?;
+            let count = crate::fs::read_node(file.node, *offset, buffer).map_err(fs_error)?;
             *offset = offset.checked_add(count).ok_or(EIO)?;
             Ok(count)
         }
@@ -644,7 +639,7 @@ pub fn read_dir_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
         return Err(EBADF);
     }
     let mut offset = file.offset.lock();
-    let entries = crate::vfs::node_entries(file.node).map_err(fs_error)?;
+    let entries = crate::fs::node_entries(file.node).map_err(fs_error)?;
     let Some(entry) = entries.get(*offset) else {
         return Ok(0);
     };
@@ -669,7 +664,7 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
             }
             let mut offset = file.offset.lock();
             let (count, next) =
-                crate::vfs::write_node(file.node, *offset, data, file.flags & OPEN_APPEND != 0)
+                crate::fs::write_node(file.node, *offset, data, file.flags & OPEN_APPEND != 0)
                     .map_err(fs_error)?;
             *offset = next;
             Ok(count)
@@ -680,7 +675,7 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
 }
 
 pub fn pipe() -> Result<[u64; 2], u64> {
-    let (reader, writer) = crate::pipe::Endpoint::pair()?;
+    let (reader, writer) = crate::ipc::pipe::Endpoint::pair()?;
     with_current(|process| {
         let read_fd = insert_fd(process, FdKind::PipeReader(reader))?;
         match insert_fd(process, FdKind::PipeWriter(writer)) {
@@ -698,17 +693,13 @@ pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
         return Err(EINVAL);
     }
     let sender = current_pid().map_err(|_| EPERM)?;
-    let uid = get_id(false)?;
+    let credentials = with_current(|process| Ok(process.credentials))?;
     let mut processes = PROCESSES.lock();
     let target = processes
         .iter_mut()
         .find(|process| process.pid == pid && process.exit.is_none())
         .ok_or(ENOENT)?;
-    if (uid != 0 && uid != u64::from(target.credentials.uid))
-        || (pid == 1 && sender != 1 && signal != 0)
-    {
-        return Err(EPERM);
-    }
+    credentials.check_signal(target.credentials, sender, pid, signal)?;
     if signal != 0 && target.pending_signal != Some(SIGKILL as u8) {
         target.pending_signal = Some(signal as u8);
     }
@@ -746,13 +737,8 @@ pub fn get_id(group: bool) -> Result<u64, u64> {
 }
 
 pub fn change_ids(uid: u64, gid: u64) -> Result<u64, u64> {
-    let uid = u32::try_from(uid).map_err(|_| EINVAL)?;
-    let gid = u32::try_from(gid).map_err(|_| EINVAL)?;
     with_current(|process| {
-        if process.credentials.uid != 0 {
-            return Err(EPERM);
-        }
-        process.credentials = Credentials { uid, gid };
+        process.credentials.change_ids(uid, gid)?;
         Ok(0)
     })
 }
@@ -774,10 +760,7 @@ pub fn with_vm<T>(
 }
 
 pub fn require_root() -> Result<(), u64> {
-    if get_id(false)? != 0 {
-        return Err(EPERM);
-    }
-    Ok(())
+    with_current(|process| process.credentials.require_root())
 }
 
 fn load_image(

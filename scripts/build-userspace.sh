@@ -14,20 +14,20 @@ mkdir -p "$out"
 binaries=()
 if [[ "$mode" == smoke ]]; then
   "${CLANG:-clang}" -target x86_64-unknown-none -ffreestanding -fno-stack-protector \
-    -mno-red-zone -c userspace/bootstrap/init.S -o "$out/init.o"
-  "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld -o "$out/init" "$out/init.o"
+    -mno-red-zone -c tests/userspace/init.S -o "$out/init.o"
+  "${LLD:-ld.lld}" -m elf_x86_64 -T tests/userspace/user.ld -o "$out/init" "$out/init.o"
   binaries+=(--init "$out/init")
   for fault in illegal divide page; do
     "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"FAULT_${fault}" \
-      -c userspace/bootstrap/fault.S -o "$out/fault-$fault.o"
-    "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld \
+      -c tests/userspace/fault.S -o "$out/fault-$fault.o"
+    "${LLD:-ld.lld}" -m elf_x86_64 -T tests/userspace/user.ld \
       -o "$out/fault-$fault" "$out/fault-$fault.o"
     binaries+=(--binary "fault-$fault" "$out/fault-$fault")
   done
   for length in long short; do
     "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"PREEMPT_${length}" \
-      -c userspace/bootstrap/preempt.S -o "$out/preempt-$length.o"
-    "${LLD:-ld.lld}" -m elf_x86_64 -T userspace/bootstrap/user.ld \
+      -c tests/userspace/preempt.S -o "$out/preempt-$length.o"
+    "${LLD:-ld.lld}" -m elf_x86_64 -T tests/userspace/user.ld \
       -o "$out/preempt-$length" "$out/preempt-$length.o"
     binaries+=(--binary "preempt-$length" "$out/preempt-$length")
   done

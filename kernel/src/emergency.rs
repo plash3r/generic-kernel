@@ -7,7 +7,7 @@ pub fn run() -> ! {
     let mut overflow = false;
     loop {
         let Some(byte) = arch::serial::read_byte() else {
-            crate::task::sleep_ticks(1);
+            crate::sched::sleep_ticks(1);
             continue;
         };
         match byte {

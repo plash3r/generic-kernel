@@ -63,7 +63,7 @@ impl ScancodeQueue {
 static SCANCODES: Mutex<ScancodeQueue> = Mutex::new(ScancodeQueue::new());
 
 pub fn interrupt() {
-    if let Some(code) = crate::arch::ps2::read_interrupt_data(false) {
+    if let Some(code) = super::ps2::read_interrupt_data(false) {
         SCANCODES.lock().push(code);
     }
 }
@@ -102,7 +102,7 @@ impl Keyboard {
             if let Some(key) = self.poll_key() {
                 return key;
             }
-            crate::task::checkpoint();
+            crate::sched::checkpoint();
             x86_64::instructions::hlt();
         }
     }

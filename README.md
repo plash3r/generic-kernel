@@ -203,19 +203,14 @@ checks that the generated LLVM IR is reproducible.
 
 ## Project layout
 
-- kernel/ — freestanding x86_64 kernel.
-- kernel/src/mm/ — Generic memory-management policy and kernel heap.
-- kernel/src/arch/ — x86_64-specific descriptor tables, MMU, I/O and devices.
-- crates/kernel-core/ — platform-independent PMM and VFS/filesystem abstractions.
-- arch/x86/ — x86 bootstrap helpers used by optical boot.
-- arch/x128/ — x128 bootstrap source.
-- tools/x128.py — x128 assembler/reference emulator.
-- tools/uefi_iso.py — builds the hybrid BIOS + UEFI ISO.
-- userspace/recontrol/ — Recontrol source, generated IR and compiler revision.
-- userspace/gui/ — pinned Generic GUI integration revision.
-- tools/image/ — BIOS and UEFI disk-image builder.
-- scripts/ — build, ISO, QEMU, x128 and Recontrol commands.
-- docs/ — architecture decisions, Linux reference notes, roadmap, kernel command, fonts and validation.
+- `arch/x86_64/` and `arch/x128/` contain the optical boot helper and the x128 reference bootstrap.
+- `kernel/src/arch/` contains CPU, interrupt, and page-table mechanics. `mm/`, `sched/`, and `process/` own memory policy, scheduling, and process lifetime.
+- `kernel/src/security/`, `syscall/`, `ipc/`, and `fs/` contain credential policy, native syscall dispatch, pipes, and the filesystem namespace.
+- `kernel/src/drivers/` groups the block, graphics, and input drivers. The USB, audio, network, and Linux compatibility directories reserve space for those subsystems.
+- `crates/kernel-core/` holds reusable kernel code. `crates/generic-uapi/` defines the native userspace ABI.
+- `userspace/` contains the init and shell sources and pinned external integration revisions. `initramfs/` contains the base GIR1 payload.
+- `tests/` contains assembly boot probes and partition fixtures. Host unit tests live beside the Rust code they exercise.
+- `tools/`, `scripts/`, and `docs/` contain host utilities, build and emulator entry points, and project documentation.
 
 ## Current boundary
 
