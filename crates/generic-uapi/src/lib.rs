@@ -39,6 +39,23 @@ pub const SYS_SIGACTION: u64 = 32;
 pub const SYS_SIGMASK: u64 = 33;
 pub const SYS_SIGRETURN: u64 = 34;
 pub const SYS_GETPID: u64 = 35;
+pub const SYS_THREAD_CREATE: u64 = 36;
+pub const SYS_THREAD_EXIT: u64 = 37;
+pub const SYS_THREAD_JOIN: u64 = 38;
+pub const SYS_GETTID: u64 = 39;
+pub const SYS_SET_FS_BASE: u64 = 40;
+pub const SYS_GET_FS_BASE: u64 = 41;
+pub const SYS_FUTEX_WAIT: u64 = 42;
+pub const SYS_FUTEX_WAKE: u64 = 43;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct ThreadStart {
+    pub entry: u64,
+    pub stack_top: u64,
+    pub argument: u64,
+    pub fs_base: u64,
+}
 
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
@@ -79,3 +96,4 @@ pub const EBUSY: u64 = (-15i64) as u64;
 pub const EROFS: u64 = (-16i64) as u64;
 pub const ENOMEM: u64 = (-17i64) as u64;
 pub const EPIPE: u64 = (-18i64) as u64;
+pub const EINTR: u64 = (-25i64) as u64;

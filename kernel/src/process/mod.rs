@@ -11,9 +11,12 @@ use kernel_core::{
 };
 use spin::Mutex;
 
+pub mod futex;
 mod signal;
+pub mod thread;
 pub use signal::Delivery;
 use signal::SignalState;
+use thread::Thread;
 
 const USER_STACK_TOP: u64 = 0x0000_0000_0400_0000;
 const USER_LIMIT: u64 = 1u64 << 39;
@@ -57,9 +60,20 @@ struct Process {
     exit: Option<Exit>,
     signals: SignalState,
     pending_image: Option<Program>,
-    saved_context: Option<Box<UserContext>>,
-    task_id: Option<crate::sched::TaskId>,
+    threads: Vec<Thread>,
+    thread_events: crate::sched::WaitKey,
+    group_exit: Option<Exit>,
     child_events: crate::sched::WaitKey,
+}
+
+impl Process {
+    fn thread(&self, tid: u64) -> Option<&Thread> {
+        self.threads.iter().find(|thread| thread.tid == tid)
+    }
+
+    fn thread_mut(&mut self, tid: u64) -> Option<&mut Thread> {
+        self.threads.iter_mut().find(|thread| thread.tid == tid)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +103,7 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static PROBE_OK: AtomicBool = AtomicBool::new(false);
 static LAST_EXIT: AtomicU64 = AtomicU64::new(0);
 static CURRENT_PID: AtomicU64 = AtomicU64::new(0);
+static CURRENT_TID: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 static INIT_TASK_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -158,9 +173,17 @@ pub fn init_probe() {
     );
 }
 
-fn run_process(pid: u64) {
+fn run_process(tid: u64) {
     let task_id = crate::sched::current_task_id();
-    let exit = loop {
+    let pid = {
+        let processes = PROCESSES.lock();
+        processes
+            .iter()
+            .find(|process| process.thread(tid).is_some())
+            .expect("scheduled thread belongs to a process")
+            .pid
+    };
+    let (exit, group) = loop {
         let (entry, stack_top, process_space, is_gui, saved_context) = {
             let mut processes = PROCESSES.lock();
             let process = processes
@@ -168,7 +191,11 @@ fn run_process(pid: u64) {
                 .find(|process| process.pid == pid)
                 .expect("scheduled userspace process disappeared");
             process.state = ProcessState::Running;
-            process.task_id = Some(task_id);
+            let thread = process
+                .thread_mut(tid)
+                .expect("scheduled thread disappeared");
+            thread.task_id = Some(task_id);
+            let saved = thread.context.take();
             (
                 process.entry,
                 process.stack_top,
@@ -177,8 +204,8 @@ fn run_process(pid: u64) {
                     .as_ref()
                     .expect("process owns its address space")
                     .handle(),
-                process.name == "/bin/generic-gui" && process.saved_context.is_none(),
-                process.saved_context.take(),
+                tid == pid && process.name == "/bin/generic-gui" && saved.is_none(),
+                saved,
             )
         };
         if is_gui {
@@ -191,8 +218,9 @@ fn run_process(pid: u64) {
             );
         }
 
-        match run_user(pid, entry, stack_top, process_space, saved_context) {
-            Execution::Exited(exit) => break exit,
+        match run_user(pid, tid, entry, stack_top, process_space, saved_context) {
+            Execution::Exited(exit) => break (exit, true),
+            Execution::ThreadExited(code) => break (Exit::Status(code), false),
             Execution::ReplaceImage => {
                 let mut processes = PROCESSES.lock();
                 let process = processes
@@ -204,6 +232,10 @@ fn run_process(pid: u64) {
                     .take()
                     .expect("exec requires a loaded image");
                 process.signals.exec();
+                process.threads.retain(|thread| thread.tid == tid);
+                let thread = process.thread_mut(tid).expect("exec thread disappeared");
+                thread.signals.exec();
+                thread.fs_base = x86_64::VirtAddr::zero();
                 process.name = program.name;
                 process.entry = program.entry;
                 process.cr3 = program.address_space.handle().root;
@@ -212,19 +244,40 @@ fn run_process(pid: u64) {
             }
         }
     };
+    finish_thread(pid, tid, exit, group);
+}
 
+fn finish_thread(pid: u64, tid: u64, exit: Exit, group: bool) {
     let mut processes = PROCESSES.lock();
     let process = processes
         .iter_mut()
         .find(|process| process.pid == pid)
         .expect("userspace process disappeared after exit");
+    if group {
+        process.group_exit.get_or_insert(exit);
+    }
+    let thread = process.thread_mut(tid).expect("exiting thread disappeared");
+    thread.exit = Some(exit);
+    thread.task_id = None;
+    thread.signals = signal::ThreadSignals::default();
+    crate::sched::wake_waiters(process.thread_events);
+
+    if process.threads.iter().any(|thread| thread.exit.is_none()) {
+        if group {
+            for task in process.threads.iter().filter_map(|thread| thread.task_id) {
+                crate::sched::interrupt_wait(task);
+            }
+        }
+        return;
+    }
+
+    let exit = process.group_exit.unwrap_or(exit);
     process.address_space.take();
-    process.saved_context.take();
     process.signals = SignalState::default();
     process.state = ProcessState::Exited;
-    process.task_id = None;
     process.exit = Some(exit);
     process.fds = Vec::new();
+    process.threads = Vec::new();
     let parent = process.parent;
     let adoptive_parent = if pid == 1 { 0 } else { 1 };
     let mut adopted_exited_child = false;
@@ -277,6 +330,7 @@ pub fn spawn_child(path: &str) -> Result<u64, &'static str> {
 
 pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
     let parent_pid = current_pid().map_err(|_| EPERM)?;
+    let parent_tid = current_tid()?;
     let pid = {
         let mut processes = PROCESSES.lock();
         if processes.len() >= MAX_PROCESSES {
@@ -295,8 +349,17 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
         let mut saved_context = Box::try_new(context.clone()).map_err(|_| ENOMEM)?;
         saved_context.set_return_value(0);
 
-        let signals = parent.signals.fork()?;
+        let signals = parent.signals.fork();
+        let parent_thread = parent.thread(parent_tid).ok_or(EPERM)?;
+        let thread_signals = parent_thread.signals.fork()?;
+        let fs_base = parent_thread.fs_base;
         let pid = next_pid().ok_or(EAGAIN)?;
+        let mut threads = Vec::new();
+        threads.try_reserve_exact(1).map_err(|_| ENOMEM)?;
+        let mut thread = Thread::new(pid, Some(saved_context));
+        thread.signals = thread_signals;
+        thread.fs_base = fs_base;
+        threads.push(thread);
         let space = parent
             .address_space
             .as_mut()
@@ -317,8 +380,9 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
             exit: None,
             signals,
             pending_image: None,
-            saved_context: Some(saved_context),
-            task_id: None,
+            threads,
+            thread_events: crate::sched::WaitKey::new(),
+            group_exit: None,
             child_events: crate::sched::WaitKey::new(),
         };
         processes.push(child);
@@ -333,6 +397,15 @@ pub fn current_pid() -> Result<u64, &'static str> {
         return Err("no current userspace process");
     }
     Ok(pid)
+}
+
+pub fn current_tid() -> Result<u64, u64> {
+    let tid = CURRENT_TID.load(Ordering::SeqCst);
+    if tid == 0 {
+        Err(EPERM)
+    } else {
+        Ok(tid)
+    }
 }
 
 pub fn child_exit(parent: u64, pid: u64) -> Result<Option<Exit>, &'static str> {
@@ -426,8 +499,10 @@ pub use preemption_smoke::run as preemption_smoke_test;
 #[cfg(feature = "smoke")]
 pub fn uapi_smoke_test() {
     let free_before = crate::mm::stats().physical_free;
+    let tasks_before = crate::sched::stats().total;
     assert_eq!(run_program("/bin/uapi-probe", 16), Ok(Exit::Status(0)));
     assert_eq!(crate::mm::stats().physical_free, free_before);
+    assert_eq!(crate::sched::stats().total, tasks_before);
 }
 
 #[cfg(feature = "smoke")]
@@ -462,6 +537,18 @@ fn prepare_program(name: String, stack_pages: u64) -> Result<Program, &'static s
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {
+    with_current(|process| {
+        if process
+            .threads
+            .iter()
+            .filter(|thread| thread.exit.is_none())
+            .count()
+            > 1
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    })?;
     let image = prepare_program(path, 16).map_err(|_| ENOENT)?;
     with_current(|process| {
         process.pending_image = Some(image);
@@ -491,6 +578,11 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         ),
     };
     let pid = next_pid().ok_or("PID space exhausted")?;
+    let mut threads = Vec::new();
+    threads
+        .try_reserve_exact(1)
+        .map_err(|_| "thread allocation failed")?;
+    threads.push(Thread::new(pid, None));
     processes.push(Process {
         pid,
         parent,
@@ -505,8 +597,9 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         exit: None,
         signals: SignalState::default(),
         pending_image: None,
-        saved_context: None,
-        task_id: None,
+        threads,
+        thread_events: crate::sched::WaitKey::new(),
+        group_exit: None,
         child_events: crate::sched::WaitKey::new(),
     });
     Ok(pid)
@@ -530,28 +623,37 @@ fn next_pid() -> Option<u64> {
 
 fn run_user(
     pid: u64,
+    tid: u64,
     entry: u64,
     stack_top: u64,
     user: crate::mm::AddressSpace,
     saved_context: Option<Box<UserContext>>,
 ) -> Execution {
-    fn activate(pid: u64, space: crate::mm::AddressSpace) {
+    fn activate(pid: u64, tid: u64, space: crate::mm::AddressSpace) {
         crate::mm::activate_address_space(space).expect("process CR3 is valid");
         CURRENT_PID.store(pid, Ordering::SeqCst);
+        CURRENT_TID.store(tid, Ordering::SeqCst);
     }
 
     let kernel = kernel_space();
-    activate(pid, user);
+    activate(pid, tid, user);
     let exit = crate::arch::user::enter(entry, stack_top, saved_context, |reason| {
-        activate(0, kernel);
-        match reason {
-            Suspension::Tick => crate::sched::checkpoint(),
-            Suspension::Pause => crate::sched::sleep_ticks(1),
+        activate(0, 0, kernel);
+        let interrupted = match reason {
+            Suspension::Tick => {
+                crate::sched::checkpoint();
+                false
+            }
+            Suspension::Pause => {
+                crate::sched::sleep_ticks(1);
+                false
+            }
             Suspension::Wait(key) => crate::sched::wait(key),
-        }
-        activate(pid, user);
+        };
+        activate(pid, tid, user);
+        interrupted
     });
-    activate(0, kernel);
+    activate(0, 0, kernel);
     exit
 }
 
@@ -794,7 +896,11 @@ pub fn syscall_wait_key(number: u64, arg0: u64, arg2: u64) -> Option<crate::sche
             FdKind::PipeReader(endpoint) | FdKind::PipeWriter(endpoint) => endpoint.wait_key(),
             _ => None,
         },
+        SYS_FUTEX_WAIT => futex::key(arg0).ok(),
         SYS_WAIT if arg2 == WAIT_BLOCKING => with_current(|process| Ok(process.child_events)).ok(),
+        SYS_THREAD_JOIN if arg2 == WAIT_BLOCKING => {
+            with_current(|process| Ok(process.thread_events)).ok()
+        }
         _ => None,
     }
 }
@@ -811,12 +917,15 @@ pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
         .find(|process| process.pid == pid && process.exit.is_none())
         .ok_or(ENOENT)?;
     credentials.check_signal(target.credentials, sender, pid, signal)?;
-    let deliverable = target.signals.send(signal);
-    let task = target.task_id;
-    drop(processes);
-    if deliverable {
-        if let Some(task) = task {
-            crate::sched::interrupt_wait(task);
+    if target.signals.send(signal) {
+        for thread in &target.threads {
+            if let Some(task) = thread.task_id {
+                if target.signals.can_deliver(signal, &thread.signals)
+                    && crate::sched::interrupt_wait(task)
+                {
+                    break;
+                }
+            }
         }
     }
     Ok(0)
@@ -827,23 +936,61 @@ pub fn set_signal_action(signal: u64, entry: u64, restorer: u64) -> Result<u64, 
 }
 
 pub fn set_signal_mask(operation: u64, mask: u64) -> Result<u64, u64> {
-    with_current(|process| process.signals.set_mask(operation, mask))
+    let tid = current_tid()?;
+    with_current(|process| {
+        process
+            .thread_mut(tid)
+            .ok_or(EPERM)?
+            .signals
+            .set_mask(operation, mask)
+    })
+}
+
+pub fn has_pending_signal() -> bool {
+    let Ok(tid) = current_tid() else { return false };
+    with_current(|process| {
+        let thread = process.thread(tid).ok_or(EPERM)?;
+        Ok(process.signals.has_pending(&thread.signals))
+    })
+    .unwrap_or(false)
 }
 
 pub fn poll_signal() -> Option<Delivery> {
-    with_current(|process| Ok(process.signals.next()))
-        .ok()
-        .flatten()
+    let tid = current_tid().ok()?;
+    with_current(|process| {
+        let thread = process
+            .threads
+            .iter()
+            .find(|thread| thread.tid == tid)
+            .ok_or(EPERM)?;
+        Ok(process.signals.next(&thread.signals))
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn save_signal_context(context: &UserContext, signal: u8) -> Result<(), u64> {
-    with_current(|process| process.signals.save_handler(context, signal))
+    let tid = current_tid()?;
+    with_current(|process| {
+        process
+            .thread_mut(tid)
+            .ok_or(EPERM)?
+            .signals
+            .save_handler(context, signal)
+    })
 }
 
 pub fn finish_signal_handler() -> Option<Box<UserContext>> {
-    with_current(|process| Ok(process.signals.finish_handler()))
-        .ok()
-        .flatten()
+    let tid = current_tid().ok()?;
+    with_current(|process| {
+        Ok(process
+            .thread_mut(tid)
+            .ok_or(EPERM)?
+            .signals
+            .finish_handler())
+    })
+    .ok()
+    .flatten()
 }
 
 pub fn node_is_open(node: OpenNode) -> bool {

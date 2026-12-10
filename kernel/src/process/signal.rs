@@ -33,8 +33,12 @@ struct SavedHandler {
 #[derive(Default)]
 pub(super) struct SignalState {
     pending: u64,
-    mask: u64,
     actions: [Action; SIGTERM as usize + 1],
+}
+
+#[derive(Default)]
+pub(super) struct ThreadSignals {
+    mask: u64,
     handler: Option<SavedHandler>,
 }
 
@@ -43,21 +47,11 @@ impl SignalState {
         matches!(signal, SIGKILL | SIGTERM | SIGUSR1 | SIGUSR2)
     }
 
-    pub fn fork(&self) -> Result<Self, u64> {
-        let handler = if let Some(active) = &self.handler {
-            Some(SavedHandler {
-                context: Box::try_new((*active.context).clone()).map_err(|_| ENOMEM)?,
-                mask: active.mask,
-            })
-        } else {
-            None
-        };
-        Ok(Self {
+    pub fn fork(&self) -> Self {
+        Self {
             pending: 0,
-            mask: self.mask,
             actions: self.actions,
-            handler,
-        })
+        }
     }
 
     pub fn exec(&mut self) {
@@ -66,7 +60,6 @@ impl SignalState {
                 *action = Action::Default;
             }
         }
-        self.handler = None;
     }
 
     pub fn send(&mut self, signal: u64) -> bool {
@@ -75,7 +68,7 @@ impl SignalState {
         }
         let bit = bit(signal);
         self.pending |= bit;
-        self.mask & bit == 0
+        true
     }
 
     pub fn set_action(&mut self, signal: u64, entry: u64, restorer: u64) -> Result<u64, u64> {
@@ -101,6 +94,77 @@ impl SignalState {
         })
     }
 
+    pub fn can_deliver(&self, signal: u64, thread: &ThreadSignals) -> bool {
+        !thread.blocked(signal)
+            && match self.actions[signal as usize] {
+                Action::Default => true,
+                Action::Handler { .. } => thread.handler.is_none(),
+                Action::Ignore => false,
+            }
+    }
+
+    fn next_signal(&self, thread: &ThreadSignals) -> Option<u64> {
+        let mut pending = self.pending & !thread.mask;
+        while pending != 0 {
+            let signal = (pending.trailing_zeros() + 1) as u64;
+            if self.can_deliver(signal, thread) {
+                return Some(signal);
+            }
+            pending &= !bit(signal);
+        }
+        None
+    }
+
+    pub fn has_pending(&self, thread: &ThreadSignals) -> bool {
+        self.next_signal(thread).is_some()
+    }
+
+    pub fn next(&mut self, thread: &ThreadSignals) -> Option<Delivery> {
+        let signal = self.next_signal(thread)?;
+        self.pending &= !bit(signal);
+        match self.actions[signal as usize] {
+            Action::Default => Some(Delivery::Terminate(signal as u8)),
+            Action::Ignore => None,
+            Action::Handler { entry, restorer } => Some(Delivery::Handler {
+                signal: signal as u8,
+                entry,
+                restorer,
+            }),
+        }
+    }
+}
+
+impl ThreadSignals {
+    pub fn blocked(&self, signal: u64) -> bool {
+        self.mask & bit(signal) != 0
+    }
+
+    pub fn fork(&self) -> Result<Self, u64> {
+        let handler = if let Some(active) = &self.handler {
+            Some(SavedHandler {
+                context: Box::try_new((*active.context).clone()).map_err(|_| ENOMEM)?,
+                mask: active.mask,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            mask: self.mask,
+            handler,
+        })
+    }
+
+    pub fn inherit_mask(&self) -> Self {
+        Self {
+            mask: self.mask,
+            handler: None,
+        }
+    }
+
+    pub fn exec(&mut self) {
+        self.handler = None;
+    }
+
     pub fn set_mask(&mut self, operation: u64, mask: u64) -> Result<u64, u64> {
         let old = self.mask;
         let mask = mask & (bit(SIGUSR1) | bit(SIGUSR2) | bit(SIGTERM));
@@ -111,32 +175,6 @@ impl SignalState {
             _ => return Err(EINVAL),
         };
         Ok(old)
-    }
-
-    pub fn next(&mut self) -> Option<Delivery> {
-        let mut deliverable = self.pending & !self.mask;
-        while deliverable != 0 {
-            let signal = (deliverable.trailing_zeros() + 1) as u64;
-            deliverable &= !bit(signal);
-            let delivery = match self.actions[signal as usize] {
-                Action::Default => Some(Delivery::Terminate(signal as u8)),
-                Action::Ignore => None,
-                Action::Handler { entry, restorer } if self.handler.is_none() => {
-                    Some(Delivery::Handler {
-                        signal: signal as u8,
-                        entry,
-                        restorer,
-                    })
-                }
-                // A second handled signal remains pending until sigreturn.
-                Action::Handler { .. } => continue,
-            };
-            self.pending &= !bit(signal);
-            if delivery.is_some() {
-                return delivery;
-            }
-        }
-        None
     }
 
     pub fn save_handler(&mut self, context: &UserContext, signal: u8) -> Result<(), u64> {

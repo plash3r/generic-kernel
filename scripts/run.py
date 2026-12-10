@@ -322,6 +322,8 @@ if b"GENERIC UAPI: fork and copy-on-write verified" not in output:
     sys.exit(f"fork and copy-on-write smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: file-backed and shared memory verified" not in output:
     sys.exit(f"file-backed and shared memory smoke FAILED; see build/{log_name}")
+if b"GENERIC UAPI: native threads, TLS and futex verified" not in output:
+    sys.exit(f"native threads, TLS and futex smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: signal masks and safe handler return verified" not in output:
     sys.exit(f"signal handling smoke FAILED; see build/{log_name}")
 if b"GENERIC UAPI: blocking pipe wakeups verified" not in output:

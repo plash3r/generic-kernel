@@ -1,7 +1,8 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::arch::asm;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use generic_system::*;
 
 core::arch::global_asm!(".global _start", "_start:", "call generic_main", "ud2",);
@@ -67,6 +68,7 @@ extern "C" fn generic_main() -> ! {
 
     verify_ipc();
     verify_signals();
+    verify_threads();
     verify_blocking_pipes();
     verify_storage();
 
@@ -427,6 +429,212 @@ extern "C" fn probe_signal_handler(signal: u64) {
         SIGUSR2 => assert_eq!(SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst), 1),
         _ => panic!("unexpected signal"),
     }
+}
+
+const THREAD_STACK: u64 = 4 * 4096;
+static THREAD_STARTED: AtomicU32 = AtomicU32::new(0);
+static THREAD_GATE: AtomicU32 = AtomicU32::new(0);
+static THREAD_SIGNAL: AtomicU32 = AtomicU32::new(0);
+static THREAD_PID: AtomicU64 = AtomicU64::new(0);
+static MAIN_TLS: u64 = 0xA1;
+static FIRST_TLS: u64 = 0xB2;
+static SECOND_TLS: u64 = 0xC3;
+
+fn thread_stack() -> u64 {
+    let base = call(SYS_MMAP, 0, THREAD_STACK, PROT_READ | PROT_WRITE);
+    assert!(!is_error(base));
+    base
+}
+
+fn start_thread(entry: extern "C" fn(u64) -> !, base: u64, arg: u64, tls: &'static u64) -> u64 {
+    let start = ThreadStart {
+        entry: entry as usize as u64,
+        stack_top: base + THREAD_STACK,
+        argument: arg,
+        fs_base: tls as *const u64 as u64,
+    };
+    let tid = call(SYS_THREAD_CREATE, &start as *const ThreadStart as u64, 0, 0);
+    assert!(!is_error(tid));
+    tid
+}
+
+fn join_thread(tid: u64, expected: u64) {
+    let mut status = u64::MAX;
+    let address = &mut status as *mut u64 as u64;
+    assert_eq!(call(SYS_THREAD_JOIN, tid, address, WAIT_BLOCKING), tid);
+    assert_eq!(status, expected);
+    assert_eq!(call(SYS_THREAD_JOIN, tid, address, 0), ECHILD);
+}
+
+fn tls_value() -> u64 {
+    let value: u64;
+    // SAFETY: the calling probe thread installed a mapped, immutable TLS word.
+    unsafe {
+        asm!("mov {}, fs:[0]", out(reg) value, options(nostack, readonly, preserves_flags));
+    }
+    value
+}
+
+fn thread_exit(status: u64) -> ! {
+    call(SYS_THREAD_EXIT, status, 0, 0);
+    unreachable!("thread returned from SYS_THREAD_EXIT");
+}
+
+extern "C" fn sharing_thread(value: u64) -> ! {
+    assert_eq!(call(SYS_GETPID, 0, 0, 0), THREAD_PID.load(Ordering::SeqCst));
+    assert_ne!(call(SYS_GETTID, 0, 0, 0), call(SYS_GETPID, 0, 0, 0));
+    assert_eq!(tls_value(), value);
+
+    THREAD_STARTED.fetch_add(1, Ordering::SeqCst);
+    while THREAD_GATE.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    let gate = THREAD_GATE.as_ptr() as u64;
+    assert_eq!(tls_value(), value);
+    assert_eq!(call(SYS_FUTEX_WAIT, gate, 1, 0), 0);
+    assert_eq!(tls_value(), value);
+    thread_exit(value);
+}
+
+extern "C" fn interrupted_thread(signal_mask: u64) -> ! {
+    assert_eq!(
+        call(SYS_SIGMASK, SIGMASK_UNBLOCK, signal_mask, 0),
+        signal_mask
+    );
+    THREAD_STARTED.store(1, Ordering::SeqCst);
+    assert_eq!(
+        call(SYS_FUTEX_WAIT, THREAD_GATE.as_ptr() as u64, 0, 0),
+        EINTR
+    );
+    assert_eq!(THREAD_SIGNAL.load(Ordering::SeqCst), 1);
+    thread_exit(42);
+}
+
+extern "C" fn thread_signal_handler(signal: u64) {
+    assert_eq!(signal, SIGUSR2);
+    THREAD_SIGNAL.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn parked_thread(_: u64) -> ! {
+    THREAD_STARTED.store(1, Ordering::SeqCst);
+    call(SYS_FUTEX_WAIT, THREAD_GATE.as_ptr() as u64, 0, 0);
+    panic!("retiring process resumed a parked thread");
+}
+
+fn verify_threads() {
+    let pid = call(SYS_GETPID, 0, 0, 0);
+    assert_eq!(call(SYS_GETTID, 0, 0, 0), pid);
+    THREAD_PID.store(pid, Ordering::SeqCst);
+    let fs_base = &MAIN_TLS as *const u64 as u64;
+    assert_eq!(call(SYS_SET_FS_BASE, 1 << 39, 0, 0), EINVAL);
+    assert_eq!(call(SYS_SET_FS_BASE, fs_base, 0, 0), 0);
+    assert_eq!(call(SYS_GET_FS_BASE, 0, 0, 0), fs_base);
+    assert_eq!(tls_value(), MAIN_TLS);
+
+    let stack1 = thread_stack();
+    let stack2 = thread_stack();
+    let gate = THREAD_GATE.as_ptr() as u64;
+    let invalid_start = ThreadStart {
+        entry: stack1,
+        stack_top: stack2 + THREAD_STACK,
+        argument: 0,
+        fs_base: 0,
+    };
+    assert_eq!(
+        call(
+            SYS_THREAD_CREATE,
+            &invalid_start as *const ThreadStart as u64,
+            0,
+            0
+        ),
+        EFAULT
+    );
+    let first = start_thread(sharing_thread, stack1, FIRST_TLS, &FIRST_TLS);
+    let second = start_thread(sharing_thread, stack2, SECOND_TLS, &SECOND_TLS);
+    assert_ne!(first, second);
+    assert_eq!(call(SYS_THREAD_JOIN, pid, 0, WAIT_BLOCKING), EINVAL);
+    assert_eq!(call(SYS_THREAD_JOIN, first, 0, 0), EAGAIN);
+    assert_eq!(path_call(SYS_EXEC, b"/bin/init", 0), EBUSY);
+
+    assert_eq!(call(SYS_FUTEX_WAIT, gate + 1, 0, 0), EINVAL);
+    assert_eq!(call(SYS_FUTEX_WAIT, 0, 0, 0), EFAULT);
+    assert_eq!(call(SYS_FUTEX_WAIT, gate, 1, 0), EAGAIN);
+    while THREAD_STARTED.load(Ordering::SeqCst) != 2 {
+        core::hint::spin_loop();
+    }
+    assert_eq!(tls_value(), MAIN_TLS);
+    THREAD_GATE.store(1, Ordering::SeqCst);
+    assert_eq!(call(SYS_FUTEX_WAKE, gate, 0, 0), 0);
+    for limit in [1, 2] {
+        let woken = loop {
+            let count = call(SYS_FUTEX_WAKE, gate, limit, 0);
+            if count != 0 {
+                break count;
+            }
+            pause();
+        };
+        assert_eq!(woken, 1);
+    }
+    assert_eq!(call(SYS_FUTEX_WAKE, gate, 2, 0), 0);
+    // Failing to copy the join status must retain the exit record.
+    assert_eq!(call(SYS_THREAD_JOIN, first, 0, WAIT_BLOCKING), EFAULT);
+    join_thread(first, FIRST_TLS);
+    join_thread(second, SECOND_TLS);
+    assert_eq!(tls_value(), MAIN_TLS);
+    assert_eq!(call(SYS_MUNMAP, stack2, THREAD_STACK, 0), 0);
+
+    THREAD_STARTED.store(0, Ordering::SeqCst);
+    THREAD_GATE.store(0, Ordering::SeqCst);
+    let mask = 1 << (SIGUSR2 - 1);
+    let handler = thread_signal_handler as *const () as u64;
+    let restorer = probe_sigreturn as *const () as u64;
+    assert_eq!(call(SYS_SIGACTION, SIGUSR2, handler, restorer), 1);
+    assert_eq!(call(SYS_SIGMASK, SIGMASK_BLOCK, mask, 0), 0);
+    let tid = start_thread(interrupted_thread, stack1, mask, &FIRST_TLS);
+    while THREAD_STARTED.load(Ordering::SeqCst) == 0 {
+        pause();
+    }
+    pause();
+    assert_eq!(call(SYS_KILL, pid, SIGUSR2, 0), 0);
+    join_thread(tid, 42);
+    assert_eq!(call(SYS_SIGMASK, SIGMASK_UNBLOCK, mask, 0), mask);
+
+    for expected in [73, 132, 128 + SIGTERM] {
+        let child = call(SYS_FORK, 0, 0, 0);
+        assert!(!is_error(child));
+        if child == 0 {
+            assert_eq!(tls_value(), MAIN_TLS);
+            THREAD_STARTED.store(0, Ordering::SeqCst);
+            let parked = start_thread(parked_thread, stack1, 0, &SECOND_TLS);
+            while THREAD_STARTED.load(Ordering::SeqCst) == 0 {
+                pause();
+            }
+            pause();
+            match expected {
+                73 => exit(73),
+                // SAFETY: the smoke case deliberately raises a userspace #UD.
+                132 => unsafe {
+                    asm!("ud2", options(noreturn));
+                },
+                _ => {
+                    let child_pid = call(SYS_GETPID, 0, 0, 0);
+                    assert_eq!(call(SYS_KILL, child_pid, SIGTERM, 0), 0);
+                    let mut status = 0u64;
+                    call(
+                        SYS_THREAD_JOIN,
+                        parked,
+                        &mut status as *mut u64 as u64,
+                        WAIT_BLOCKING,
+                    );
+                    panic!("blocking join delayed a pending termination signal");
+                }
+            }
+        }
+        assert_eq!(wait_status(child), expected);
+    }
+    assert_eq!(call(SYS_MUNMAP, stack1, THREAD_STACK, 0), 0);
+    assert_eq!(call(SYS_SET_FS_BASE, 0, 0, 0), 0);
+    print(b"GENERIC UAPI: native threads, TLS and futex verified\n");
 }
 
 fn verify_storage() {

@@ -10,6 +10,7 @@ const EXEC_SENTINEL: i64 = -19;
 const FORK_SENTINEL: i64 = -20;
 const SIGRETURN_SENTINEL: i64 = -21;
 const WAIT_SENTINEL: i64 = -22;
+const THREAD_EXIT_SENTINEL: i64 = -23;
 const RAX_SLOT: usize = 14;
 const RDI_SLOT: usize = 9;
 const RDX_SLOT: usize = 11;
@@ -45,6 +46,7 @@ impl Exit {
 
 pub enum Execution {
     Exited(Exit),
+    ThreadExited(u64),
     ReplaceImage,
 }
 
@@ -73,6 +75,28 @@ pub struct UserContext {
 }
 
 impl UserContext {
+    pub fn new(rip: u64, rsp: u64) -> Self {
+        let (cs, ss) = crate::arch::interrupts::user_selectors();
+        let mut context = UserContext {
+            frame: TrapFrame {
+                registers: [0; 15],
+                rip,
+                cs: cs.into(),
+                rflags: 0x202,
+                rsp,
+                ss: ss.into(),
+            },
+            fx_state: [0; 512],
+        };
+        context.fx_state[..2].copy_from_slice(&0x037f_u16.to_le_bytes()); // x87 control word
+        context.fx_state[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes()); // MXCSR
+        context
+    }
+
+    pub fn set_first_argument(&mut self, value: u64) {
+        self.frame.registers[RDI_SLOT] = value;
+    }
+
     pub fn set_return_value(&mut self, value: u64) {
         self.frame.registers[RAX_SLOT] = value;
     }
@@ -180,6 +204,8 @@ generic_int80_entry:
     je .Lgeneric_user_sigreturn
     cmp rax, {wait_sentinel}
     je .Lgeneric_user_wait
+    cmp rax, {thread_exit_sentinel}
+    je .Lgeneric_thread_exit
 
     mov [rsp + {rax_offset}], rax
 
@@ -230,6 +256,8 @@ generic_int80_entry:
     xor eax, eax
     jmp .Lgeneric_return_to_kernel
 
+.Lgeneric_thread_exit:
+    mov byte ptr [rip + GENERIC_USER_EVENT], 7
 .Lgeneric_user_exit:
     mov rax, [rip + GENERIC_USER_EXIT_CODE]
     jmp .Lgeneric_return_to_kernel
@@ -256,6 +284,7 @@ generic_abort_user:
     fork_sentinel = const FORK_SENTINEL,
     sigreturn_sentinel = const SIGRETURN_SENTINEL,
     wait_sentinel = const WAIT_SENTINEL,
+    thread_exit_sentinel = const THREAD_EXIT_SENTINEL,
     rax_offset = const RAX_SLOT * core::mem::size_of::<u64>(),
     fx_offset = const core::mem::offset_of!(UserContext, fx_state),
     frame_words = const core::mem::size_of::<TrapFrame>() / 8,
@@ -289,7 +318,7 @@ pub fn init_context_state() {
             flags.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
         });
         Cr4::update(|flags| {
-            flags.remove(Cr4Flags::OSXSAVE);
+            flags.remove(Cr4Flags::OSXSAVE | Cr4Flags::FSGSBASE);
             flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
         });
     }
@@ -306,35 +335,24 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
+pub fn write_user_fs_base(base: VirtAddr) {
+    x86_64::registers::model_specific::FsBase::write(base);
+}
+
 pub fn enter(
     user_rip: u64,
     user_rsp: u64,
     saved_context: Option<alloc::boxed::Box<UserContext>>,
-    mut on_suspend: impl FnMut(Suspension),
+    mut on_suspend: impl FnMut(Suspension) -> bool,
 ) -> Execution {
-    let mut context = match saved_context {
-        Some(saved) => *saved,
-        None => {
-            let (cs, ss) = crate::arch::interrupts::user_selectors();
-            let mut context = UserContext {
-                frame: TrapFrame {
-                    registers: [0; 15],
-                    rip: user_rip,
-                    cs: cs.into(),
-                    rflags: 0x202,
-                    rsp: user_rsp,
-                    ss: ss.into(),
-                },
-                fx_state: [0; 512],
-            };
-            context.fx_state[..2].copy_from_slice(&0x037f_u16.to_le_bytes()); // x87 control word
-            context.fx_state[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes()); // MXCSR
-            context
-        }
-    };
+    let mut context =
+        saved_context.map_or_else(|| UserContext::new(user_rip, user_rsp), |saved| *saved);
 
     let status = loop {
         use crate::process::{self, Delivery};
+        if let Some(exit) = process::thread::group_exit() {
+            return signal_exit(exit);
+        }
         match process::poll_signal() {
             Some(Delivery::Terminate(signal)) => return signal_exit(Exit::Signal(signal)),
             Some(Delivery::Handler {
@@ -359,7 +377,10 @@ pub fn enter(
             // Trap assembly uses these pointers only until this same CPU returns here.
             unsafe {
                 GENERIC_USER_EVENT = 0;
+                let kernel_fs = x86_64::registers::model_specific::FsBase::read();
+                write_user_fs_base(process::thread::fs_base());
                 let status = generic_enter_user(&mut context);
+                write_user_fs_base(kernel_fs);
                 GENERIC_USER_KERNEL_RSP = 0;
                 GENERIC_USER_CONTEXT = core::ptr::null_mut();
                 let event = GENERIC_USER_EVENT;
@@ -389,6 +410,10 @@ pub fn enter(
             }
             continue;
         }
+        if kind == 7 {
+            LAST_EXIT.store(status, Ordering::SeqCst);
+            return Execution::ThreadExited(status);
+        }
         if kind == 6 {
             let registers = &context.frame.registers;
             if let Some(key) = crate::process::syscall_wait_key(
@@ -396,10 +421,17 @@ pub fn enter(
                 registers[RDI_SLOT],
                 registers[RDX_SLOT],
             ) {
-                // INT imm8 is two bytes. Retry with the original arguments on wake,
-                // revalidating userspace buffers and the state of the resource.
-                context.frame.rip -= 2;
-                on_suspend(Suspension::Wait(key));
+                if registers[RAX_SLOT] == generic_uapi::SYS_FUTEX_WAIT {
+                    let interrupted =
+                        process::has_pending_signal() || on_suspend(Suspension::Wait(key));
+                    context.set_return_value(if interrupted { generic_uapi::EINTR } else { 0 });
+                } else {
+                    // INT imm8 is two bytes. Revalidate buffers and resource state on retry.
+                    context.frame.rip -= 2;
+                    if !process::has_pending_signal() {
+                        on_suspend(Suspension::Wait(key));
+                    }
+                }
             } else {
                 context.set_return_value(generic_uapi::EBADF);
             }
@@ -447,12 +479,17 @@ extern "C" fn generic_syscall_dispatch(
     use crate::syscall::{self, Outcome};
 
     LAST_CPL.store(caller_cs & 3, Ordering::SeqCst);
-    match syscall::dispatch(number, arg0, arg1, arg2) {
+    let outcome = syscall::dispatch(number, arg0, arg1, arg2);
+    match outcome {
         Outcome::Return(value) => value,
-        Outcome::Exit(status) => {
+        Outcome::Exit(status) | Outcome::ThreadExit(status) => {
             // SAFETY: the syscall interrupt gate masks interrupts on this CPU.
             unsafe { GENERIC_USER_EXIT_CODE = status };
-            EXIT_SENTINEL as u64
+            if matches!(outcome, Outcome::ThreadExit(_)) {
+                THREAD_EXIT_SENTINEL as u64
+            } else {
+                EXIT_SENTINEL as u64
+            }
         }
         Outcome::Pause => PAUSE_SENTINEL as u64,
         Outcome::ReplaceImage => EXEC_SENTINEL as u64,

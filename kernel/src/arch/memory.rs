@@ -463,7 +463,7 @@ pub fn user_range_accessible(
     let mut page = first_page;
 
     loop {
-        if !user_page_accessible(physical_memory_offset, root, page, writable) {
+        if !user_page_accessible(physical_memory_offset, root, page, writable, false) {
             return false;
         }
         if page == last_page {
@@ -478,16 +478,23 @@ pub fn user_range_accessible(
     true
 }
 
+pub fn user_instruction_accessible(physical_memory_offset: u64, address: u64) -> bool {
+    address < USER_ADDRESS_LIMIT
+        && user_page_accessible(physical_memory_offset, active_root(), address, false, true)
+}
+
 fn user_page_accessible(
     physical_memory_offset: u64,
     root: u64,
     virtual_address: u64,
     writable: bool,
+    executable: bool,
 ) -> bool {
     const PRESENT: u64 = 1 << 0;
     const WRITABLE: u64 = 1 << 1;
     const USER: u64 = 1 << 2;
     const HUGE: u64 = 1 << 7;
+    const NO_EXECUTE: u64 = 1 << 63;
     const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 
     let indexes = [
@@ -508,7 +515,7 @@ fn user_page_accessible(
         if entry & PRESENT == 0 || entry & USER == 0 {
             return false;
         }
-        if writable && entry & WRITABLE == 0 {
+        if (writable && entry & WRITABLE == 0) || (executable && entry & NO_EXECUTE != 0) {
             return false;
         }
 

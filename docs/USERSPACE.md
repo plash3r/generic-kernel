@@ -15,11 +15,35 @@ reaps a child after copying its status successfully, and target PID 0 selects
 any child of the caller. `WAIT_BLOCKING` parks the task in the child's exit
 queue instead of returning `EAGAIN`. PID 1 uses this mode to reap services.
 
-Each scheduled process owns a private CR3 and user mappings. Timer
-interrupts save general registers, the hardware frame and x87/SSE state.
-The scheduler switches with the kernel address space active. The current
-single-CPU implementation uses the baseline FXSAVE format. Unhandled user
-exceptions end the process and report a signal-style wait status.
+Each scheduled process owns a private CR3 and user mappings. Threads in the
+process share its mappings, descriptors and credentials. Timer interrupts
+save each thread's registers, hardware frame and x87/SSE state. The scheduler
+switches at safe points with the kernel address space active. The single-CPU
+implementation uses the baseline FXSAVE format. An unhandled user exception
+ends the thread group and reports a signal-style process wait status.
+
+- `thread_create(&ThreadStart)` takes an executable entry address, the
+  16-byte-aligned top of a writable userspace stack, an initial argument in
+  RDI and an FS base. Each stack belongs to userspace and must stay mapped
+  until its thread exits. The entry function must call `thread_exit` because
+  returning raises a fault. `getpid` is shared by the process and its initial thread has the
+  same value for `gettid`. Threads created later have distinct TIDs.
+- `thread_exit(status)` exits the caller. `thread_join(tid, &status, flags)`
+  collects another thread in the same process after copying out its status.
+  `WAIT_BLOCKING` parks the caller until exit. A process can hold 32 records
+  including its initial thread and exited threads awaiting join.
+  `exit(status)` terminates the whole group. The process releases its
+  address space and descriptors when the last thread exits.
+- `set_fs_base(address)` and `get_fs_base()` access the caller's x86_64 TLS
+  base. Fork copies the caller's TLS base and creates one thread in the
+  child. Native exec clears TLS and returns `EBUSY` if siblings are alive.
+- `futex_wait(address, expected)` compares a naturally aligned 32-bit word
+  and parks the thread if it matches. It returns `EAGAIN` if the value
+  differs and `EINTR` if a signal interrupts the wait.
+  `futex_wake(address, limit)` returns the number of threads woken, up to
+  the supplied limit. The wait key is process-local and the caller must keep
+  the word mapped throughout the wait. Shared-object keys and timed waits
+  are future work.
 
 During a normal boot, `/bin/init` is PID 1. It starts `/bin/generic-gui` when
 available and starts the serial `/bin/sh` when the graphical service is
@@ -60,13 +84,15 @@ pipe until progress is possible. Flags zero preserve nonblocking `EAGAIN`.
 Closing an endpoint or sending a deliverable signal wakes its waiters. `SIGKILL` and default termination
 for `SIGTERM` are delivered at safe scheduling boundaries. `sigaction`
 supports custom handlers or ignore for `SIGTERM`, `SIGUSR1` and `SIGUSR2`.
-`sigmask` operates on bits numbered from signal minus one. `SIGKILL` remains
+Handlers and pending signals are process-wide. Each thread has its own mask
+and saved handler state. `sigmask` operates on bits numbered from signal
+minus one. `SIGKILL` remains
 unmaskable. A custom handler receives the signal number as its first argument.
 It returns through the supplied userspace restorer, which invokes
 `sigreturn`; the saved CPU context remains in the kernel. A second handled
 signal stays pending until the current handler returns.
 
 UID/GID changes from root are supported, and device controls and filesystem
-mutation are restricted. Per-inode access modes, user threads, synchronous
+mutation are restricted. Per-inode access modes, synchronous
 fault handlers, a Linux stack/ELF personality and extended CPU state remain
 future work.

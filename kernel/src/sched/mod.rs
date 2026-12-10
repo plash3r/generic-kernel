@@ -48,11 +48,14 @@ unsafe extern "C" {
 pub type TaskId = u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WaitKey(u64);
+pub enum WaitKey {
+    Event(u64),
+    Futex { pid: u64, address: u64 },
+}
 
 impl WaitKey {
     pub fn new() -> Self {
-        Self(NEXT_WAIT_KEY.fetch_add(1, Ordering::Relaxed))
+        Self::Event(NEXT_WAIT_KEY.fetch_add(1, Ordering::Relaxed))
     }
 }
 
@@ -86,6 +89,7 @@ struct Task {
     rsp: u64,
     _stack: Option<Box<[u128]>>,
     entry: Option<TaskEntry>,
+    wait_interrupted: bool,
 }
 
 pub struct TaskInfo {
@@ -168,6 +172,7 @@ pub fn init() {
             rsp: 0,
             _stack: None,
             entry: None,
+            wait_interrupted: false,
         });
         scheduler.current = 0;
         scheduler.next_id = 1;
@@ -214,6 +219,7 @@ fn spawn_entry(name: &'static str, entry: TaskEntry) -> Option<TaskId> {
             rsp,
             _stack: Some(stack),
             entry: Some(entry),
+            wait_interrupted: false,
         });
         Some(id)
     })
@@ -338,26 +344,41 @@ pub fn current_task_id() -> TaskId {
 }
 
 pub fn wake_waiters(key: WaitKey) {
-    wake_waiting(|_, waiting| waiting == key);
+    wake_waiters_up_to(key, usize::MAX);
 }
 
-pub fn interrupt_wait(task: TaskId) {
-    wake_waiting(|id, _| id == task);
+pub fn wake_waiters_up_to(key: WaitKey, limit: usize) -> usize {
+    wake_waiting(limit, false, |_, waiting| waiting == key)
 }
 
-fn wake_waiting(matches: impl Fn(TaskId, WaitKey) -> bool) {
+pub fn interrupt_wait(task: TaskId) -> bool {
+    wake_waiting(1, true, |id, _| id == task) != 0
+}
+
+fn wake_waiting(
+    limit: usize,
+    interrupted: bool,
+    matches: impl Fn(TaskId, WaitKey) -> bool,
+) -> usize {
     x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut count = 0;
         for task in &mut SCHEDULER.lock().tasks {
+            if count == limit {
+                break;
+            }
             if let InternalState::Waiting(key) = task.state {
                 if matches(task.id, key) {
                     task.state = InternalState::Ready;
+                    task.wait_interrupted = interrupted;
+                    count += 1;
                 }
             }
         }
-    });
+        count
+    })
 }
 
-pub fn wait(key: WaitKey) {
+pub fn wait(key: WaitKey) -> bool {
     use x86_64::instructions::interrupts;
 
     let interrupts_enabled = interrupts::are_enabled();
@@ -365,6 +386,7 @@ pub fn wait(key: WaitKey) {
     {
         let mut scheduler = SCHEDULER.lock();
         let current = scheduler.current;
+        scheduler.tasks[current].wait_interrupted = false;
         scheduler.tasks[current].state = InternalState::Waiting(key);
     }
 
@@ -399,6 +421,8 @@ pub fn wait(key: WaitKey) {
         unsafe { generic_context_switch(switch.old_rsp, switch.new_rsp) };
         reap_exited();
     }
+    let scheduler = SCHEDULER.lock();
+    scheduler.tasks[scheduler.current].wait_interrupted
 }
 
 fn reap_exited() {

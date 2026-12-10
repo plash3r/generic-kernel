@@ -6,6 +6,7 @@ const DISPLAY_INFO_BYTES: usize = 32;
 pub enum Outcome {
     Return(u64),
     Exit(u64),
+    ThreadExit(u64),
     Pause,
     ReplaceImage,
     Fork,
@@ -16,6 +17,12 @@ pub enum Outcome {
 pub fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Outcome {
     match number {
         SYS_EXIT => Outcome::Exit(arg0),
+        SYS_THREAD_EXIT => Outcome::ThreadExit(arg0),
+        SYS_FUTEX_WAIT => match crate::process::futex::matches(arg0, arg1) {
+            Ok(true) => Outcome::Wait,
+            Ok(false) => Outcome::Return(EAGAIN),
+            Err(error) => Outcome::Return(error),
+        },
         SYS_PAUSE => Outcome::Pause,
         SYS_FORK => Outcome::Fork,
         SYS_SIGRETURN => Outcome::SignalReturn,
@@ -147,6 +154,14 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             crate::process::set_signal_action(arg0, arg1, arg2).unwrap_or_else(|error| error)
         }
         SYS_SIGMASK => crate::process::set_signal_mask(arg0, arg1).unwrap_or_else(|error| error),
+        SYS_THREAD_CREATE => crate::process::thread::create(arg0).unwrap_or_else(|error| error),
+        SYS_THREAD_JOIN => {
+            crate::process::thread::join(arg0, arg1, arg2).unwrap_or_else(|error| error)
+        }
+        SYS_GETTID => crate::process::current_tid().unwrap_or(EPERM),
+        SYS_SET_FS_BASE => crate::process::thread::set_fs_base(arg0).unwrap_or_else(|error| error),
+        SYS_GET_FS_BASE => crate::process::thread::fs_base().as_u64(),
+        SYS_FUTEX_WAKE => crate::process::futex::wake(arg0, arg1).unwrap_or_else(|error| error),
         SYS_GETPID => crate::process::current_pid().unwrap_or(EPERM),
         SYS_POWER => {
             if let Err(error) = crate::process::require_root() {

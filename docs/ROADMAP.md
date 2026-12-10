@@ -13,9 +13,11 @@
    routing, IRQ-driven PS/2 keyboard/mouse input, a 100 Hz PIT system timer and
    monotonic tick/millisecond clock. Remaining: LAPIC/TSC timer calibration,
    richer clock sources and SMP interrupt routing.
-4. Tasks and processes — single-CPU round-robin preempts user processes
-   on PIT ticks. Dedicated kernel stacks and private CR3 roots are reclaimed
-   after exit. Remaining: native user threads, SMP and extended CPU state.
+4. Tasks and processes — single-CPU round-robin preempts user threads on PIT
+   ticks. Threads have separate kernel stacks, TLS and signal masks. The native
+   ABI supports join, group exit and process-private futexes. Kernel stacks
+   and private CR3 roots are reclaimed after exit. SMP and extended CPU state
+   remain future work.
 5. Userspace — PID 1 supervises and reaps services, including the serial shell
    and optional Generic GUI. The native ABI has image replacement, dynamic
    descriptors, UID/GID, pipes, termination signals, anonymous VMA memory and fork/COW.

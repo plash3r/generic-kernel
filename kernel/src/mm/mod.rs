@@ -627,6 +627,18 @@ pub fn validate_user_range(
     Ok(())
 }
 
+pub fn validate_user_execution(address: u64) -> Result<(), &'static str> {
+    let offset = (*PHYSICAL_MEMORY_OFFSET.lock()).ok_or("physical memory is not initialized")?;
+    let accessible = || crate::arch::memory::user_instruction_accessible(offset, address);
+    if accessible()
+        || (crate::process::resolve_demand_page(address, Access::Execute) && accessible())
+    {
+        Ok(())
+    } else {
+        Err("invalid userspace instruction address")
+    }
+}
+
 pub fn copy_to_user(address: u64, data: &[u8], maximum: usize) -> Result<(), &'static str> {
     if data.len() > maximum {
         return Err("userspace buffer exceeds syscall limit");

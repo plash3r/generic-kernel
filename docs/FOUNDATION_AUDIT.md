@@ -25,16 +25,18 @@ single-CPU QEMU on x86_64. The x128 reference image remains independently tested
   drop, blocking pipe and child-exit wakeups, signal delivery and safe handler return, anonymous demand paging, VM rights, file-backed and shared mappings,
   and virtual filesystem reads. Separate probes exercise fault isolation,
   resource reclamation, native fork with Copy-on-Write and preemption of a
-  user workload that never yields.
+  user workload that never yields. The userspace probe also covers thread
+  preemption, TLS, join, bounded futex wakeups, interruption by signals
+  and thread-group exit on a syscall or fatal user exception.
 - Blank and foreign writable images are compared by SHA-256 before and after
   normal boot. Recontrol IR regeneration agrees with the checked-in IR, and
   the x128 reference smoke passes.
 
 ## Remaining work
 
-Implement user threads, synchronous fault handlers and named IPC endpoints.
+Implement synchronous fault handlers, shared and timed futex waits, and named IPC endpoints.
 Extend per-inode permission checks and descriptor unlink semantics. Implement
 ext2, FAT32 and ext4 read/write and JBD2 replay. Design and test GenericFS v2
 and its offline migration. The existing native UAPI still needs a separate
 Linux x86_64 entry and ELF personality, including the Linux startup stack,
-TLS and an interpreter path before Linux BusyBox can run.
+Linux TLS setup and an interpreter path for dynamic applications.
