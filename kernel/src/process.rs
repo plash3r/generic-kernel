@@ -440,6 +440,24 @@ pub fn processes() -> Vec<ProcessInfo> {
         .collect()
 }
 
+pub fn process_ids() -> Vec<u64> {
+    PROCESSES.lock().iter().map(|process| process.pid).collect()
+}
+
+pub fn process_status(pid: u64) -> Option<String> {
+    let processes = PROCESSES.lock();
+    let process = processes.iter().find(|process| process.pid == pid)?;
+    Some(alloc::format!(
+        "Name:\t{}\nState:\t{:?}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\nGid:\t{}\n",
+        process.name,
+        process.state,
+        process.pid,
+        process.parent,
+        process.credentials.uid,
+        process.credentials.gid,
+    ))
+}
+
 fn with_current<T>(operation: impl FnOnce(&mut Process) -> Result<T, u64>) -> Result<T, u64> {
     let pid = current_pid().map_err(|_| EBADF)?;
     let mut processes = PROCESSES.lock();
@@ -478,6 +496,7 @@ pub fn fs_error(error: VfsError) -> u64 {
     match error {
         VfsError::NotFound => ENOENT,
         VfsError::Busy => EBUSY,
+        VfsError::ReadOnly => EROFS,
         VfsError::InvalidPath | VfsError::InvalidName | VfsError::NotDirectory => EINVAL,
         _ => EIO,
     }

@@ -24,6 +24,27 @@ extern "C" fn generic_main() -> ! {
     release_fd(duplicate);
     assert_eq!(path_call(SYS_REMOVE, path, 0), 0);
 
+    let zero = path_call(SYS_OPEN, b"/dev/zero", OPEN_READ);
+    assert!(!is_error(zero));
+    let mut device_bytes = [0xff; 8];
+    assert_eq!(read(SYS_READ, zero, &mut device_bytes), 8);
+    assert_eq!(device_bytes, [0; 8]);
+    release_fd(zero);
+
+    let version = path_call(SYS_OPEN, b"/sys/kernel/abi_version", OPEN_READ);
+    assert!(!is_error(version));
+    assert_eq!(read(SYS_READ, version, &mut buffer), 2);
+    assert_eq!(&buffer, b"1\n");
+    release_fd(version);
+
+    let status = path_call(SYS_OPEN, b"/proc/self/status", OPEN_READ);
+    assert!(!is_error(status));
+    let mut snapshot = [0; 256];
+    let size = read(SYS_READ, status, &mut snapshot);
+    assert!(size <= snapshot.len() as u64);
+    assert!(snapshot[..size as usize].starts_with(b"Name:\t/bin/uapi-probe"));
+    release_fd(status);
+
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
     assert_eq!(call(SYS_GET_ID, 0, 0, 0), 1000);
     assert_eq!(call(SYS_GET_ID, 1, 0, 0), 1001);
@@ -31,6 +52,7 @@ extern "C" fn generic_main() -> ! {
     assert_eq!(path_call(SYS_MKDIR, b"/tmp/restricted", 0), EPERM);
     assert_eq!(call(SYS_POWER, u64::MAX, 0, 0), EPERM);
     print(b"GENERIC UAPI: descriptors and credentials verified\n");
+    print(b"GENERIC UAPI: virtual filesystems verified\n");
     exit(0);
 }
 

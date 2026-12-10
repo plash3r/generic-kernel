@@ -9,12 +9,16 @@ use kernel_core::{
 };
 use spin::Mutex;
 
+mod virtual_fs;
+
 static VFS: Mutex<Option<Vfs>> = Mutex::new(None);
 
 pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     let mut vfs = Vfs::new(Box::new(RamFs::new()));
 
-    for path in ["/bin", "/dev", "/etc", "/home", "/mnt", "/tmp", "/vol"] {
+    for path in [
+        "/bin", "/dev", "/etc", "/home", "/mnt", "/proc", "/sys", "/tmp", "/vol",
+    ] {
         vfs.create_dir(path)
             .unwrap_or_else(|error| panic!("failed to create {path}: {error}"));
     }
@@ -25,6 +29,24 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
         "[ok] initramfs {} files loaded into root ramfs\n",
         initramfs_files
     );
+
+    for (name, filesystem) in [
+        (
+            "/tmp",
+            Box::new(RamFs::named("tmpfs")) as Box<dyn kernel_core::vfs::FileSystem>,
+        ),
+        ("/dev", Box::new(virtual_fs::VirtualFs::Dev)),
+        ("/proc", Box::new(virtual_fs::VirtualFs::Proc)),
+        (
+            "/sys",
+            Box::new(virtual_fs::VirtualFs::Sys {
+                block_device: block_device.is_some(),
+            }),
+        ),
+    ] {
+        vfs.mount(name, filesystem)
+            .unwrap_or_else(|error| panic!("failed to mount {name}: {error}"));
+    }
 
     #[cfg(feature = "smoke")]
     verify_ramfs(&mut vfs);

@@ -44,3 +44,4 @@ pub const EIO: u64 = (-12i64) as u64;
 pub const EMFILE: u64 = (-13i64) as u64;
 pub const EPERM: u64 = (-14i64) as u64;
 pub const EBUSY: u64 = (-15i64) as u64;
+pub const EROFS: u64 = (-16i64) as u64;

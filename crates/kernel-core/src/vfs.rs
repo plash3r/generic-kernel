@@ -48,6 +48,7 @@ pub enum VfsError {
     DirectoryNotEmpty,
     RootImmutable,
     Busy,
+    ReadOnly,
     AlreadyMounted,
     MountPointNotDirectory,
     OffsetOverflow,
@@ -69,6 +70,7 @@ impl fmt::Display for VfsError {
             Self::IsDirectory => "is a directory",
             Self::DirectoryNotEmpty => "directory not empty",
             Self::Busy => "node is in use",
+            Self::ReadOnly => "filesystem is read-only",
             Self::RootImmutable => "cannot remove filesystem root",
             Self::AlreadyMounted => "mount point already has a filesystem",
             Self::MountPointNotDirectory => "mount point is not a directory",
@@ -434,15 +436,21 @@ impl RamNode {
 
 /// Simple read-write memory filesystem used as Generic's first VFS backend.
 pub struct RamFs {
+    name: &'static str,
     nodes: BTreeMap<Inode, RamNode>,
     next_inode: Inode,
 }
 
 impl RamFs {
     pub fn new() -> Self {
+        Self::named("ramfs")
+    }
+
+    pub fn named(name: &'static str) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(1, RamNode::directory());
         Self {
+            name,
             nodes,
             next_inode: 2,
         }
@@ -499,7 +507,7 @@ impl Default for RamFs {
 
 impl FileSystem for RamFs {
     fn name(&self) -> &'static str {
-        "ramfs"
+        self.name
     }
 
     fn root_inode(&self) -> Inode {
