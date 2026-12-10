@@ -42,7 +42,7 @@ parser.add_argument(
 parser.add_argument("--storage-image", type=Path, help="attach an explicit raw virtio-blk image")
 parser.add_argument(
     "--expect-storage",
-    choices=("fixture", "skipped"),
+    choices=("fixture", "recovered", "skipped"),
     help="assert that the guest read the storage fixture or skipped an unknown image",
 )
 args = parser.parse_args()
@@ -272,9 +272,13 @@ sys.stdout.buffer.write(output)
 if args.expect_storage == "skipped":
     if b"[warn] storage skipped:" not in output or b"[ok] GenericFS mounted" in output:
         sys.exit(f"unknown storage was not skipped; see build/{log_name}")
-elif args.expect_storage == "fixture":
+elif args.expect_storage in ("fixture", "recovered"):
     if b"[ok] GenericFS read the storage fixture" not in output:
         sys.exit(f"storage fixture was not read; see build/{log_name}")
+    recovered = b"GENERIC UAPI: recovered the storage marker" in output
+    written = b"GENERIC UAPI: wrote the storage marker" in output
+    if not recovered and (args.expect_storage == "recovered" or not written):
+        sys.exit(f"userspace storage persistence smoke FAILED; see build/{log_name}")
 
 if not args.smoke:
     if code is not None or b"GENERIC: READY" not in output or b"GENERIC: PANIC" in output:

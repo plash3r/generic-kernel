@@ -50,9 +50,8 @@ jobs:
       - name: Persistent storage smoke test
         run: |
           bash scripts/storage.sh fixture 16M
-          for pass in 1 2; do
-            python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
-          done
+          python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage fixture
+          python3 scripts/run.py --smoke --storage-image build/generic-storage-fixture.img --expect-storage recovered
       - name: GPT and MBR storage smoke
         run: |
           for scheme in mbr gpt; do

@@ -48,6 +48,7 @@ extern "C" fn generic_main() -> ! {
     verify_vm();
 
     verify_ipc();
+    verify_storage();
 
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
     assert_eq!(call(SYS_GET_ID, 0, 0, 0), 1000);
@@ -145,6 +146,38 @@ fn verify_ipc() {
     assert_eq!(call(SYS_WAIT, child, status_address, 0), ECHILD);
     assert_eq!(call(SYS_KILL, 1, SIGKILL, 0), ENOENT);
     print(b"GENERIC UAPI: pipe and termination signal verified\n");
+}
+
+fn verify_storage() {
+    let fixture = path_call(SYS_OPEN, b"/mnt/.generic-smoke-fixture", OPEN_READ);
+    if fixture == ENOENT {
+        return;
+    }
+    assert!(!is_error(fixture));
+    let expected = b"generic-storage-smoke-v1";
+    let mut buffer = [0; 32];
+    let actual = read(SYS_READ, fixture, &mut buffer);
+    release_fd(fixture);
+    if actual != expected.len() as u64 || &buffer[..expected.len()] != expected {
+        return;
+    }
+
+    let path = b"/mnt/.generic-userspace-persist";
+    let marker = b"generic-userspace-persistence-v1";
+    let fd = path_call(SYS_OPEN, path, OPEN_READ);
+    if fd == ENOENT {
+        let fd = path_call(SYS_OPEN, path, OPEN_WRITE | OPEN_CREATE);
+        assert!(!is_error(fd));
+        assert_eq!(write(fd, marker), marker.len() as u64);
+        release_fd(fd);
+        print(b"GENERIC UAPI: wrote the storage marker\n");
+    } else {
+        assert!(!is_error(fd));
+        assert_eq!(read(SYS_READ, fd, &mut buffer), marker.len() as u64);
+        assert_eq!(&buffer[..marker.len()], marker);
+        release_fd(fd);
+        print(b"GENERIC UAPI: recovered the storage marker\n");
+    }
 }
 
 #[panic_handler]
