@@ -191,6 +191,8 @@ if args.shell_smoke:
                 command(b"append state.txt -round", b"generic:/tmp/foundation# ")
                 command(b"ls", b"state.txt\r\ngeneric:/tmp/foundation# ")
                 command(b"cat state.txt", b"first-roundgeneric:/tmp/foundation# ")
+                command(b"exec /bin/sh", b"GENERIC USER: shell ready")
+                expect(b"generic:/# ")
                 command(b"exit", b"GENERIC USER: shell ready")
                 if b"GENERIC: PANIC" in output or b"GENERIC USER: shell panic" in output:
                     raise RuntimeError("guest reported a panic")

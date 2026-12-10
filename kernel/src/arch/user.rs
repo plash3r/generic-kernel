@@ -8,6 +8,7 @@ use generic_uapi::*;
 
 const EXIT_SENTINEL: u64 = u64::MAX;
 const PAUSE_SENTINEL: u64 = (-8i64) as u64;
+const EXEC_SENTINEL: u64 = (-19i64) as u64;
 const MAX_WRITE_BYTES: usize = 4096;
 const DISPLAY_INFO_BYTES: usize = 32;
 
@@ -38,6 +39,11 @@ impl Exit {
             Self::Signal(signal) => 128 + u64::from(signal),
         }
     }
+}
+
+pub enum Execution {
+    Exited(Exit),
+    ReplaceImage,
 }
 
 #[repr(C)]
@@ -132,6 +138,8 @@ generic_int80_entry:
     je .Lgeneric_user_exit
     cmp rax, -8
     je .Lgeneric_user_pause
+    cmp rax, -19
+    je .Lgeneric_user_exec
 
     mov [rsp + 112], rax
 
@@ -152,6 +160,11 @@ generic_int80_entry:
     pop rbx
     pop rax
     iretq
+
+.Lgeneric_user_exec:
+    mov byte ptr [rip + GENERIC_USER_EVENT], 3
+    xor eax, eax
+    jmp .Lgeneric_return_to_kernel
 
 .Lgeneric_user_pause:
     mov qword ptr [rsp + 112], 0
@@ -234,7 +247,11 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
-pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool) -> Option<u8>) -> Exit {
+pub fn enter(
+    user_rip: u64,
+    user_rsp: u64,
+    mut on_suspend: impl FnMut(bool) -> Option<u8>,
+) -> Execution {
     let (cs, ss) = crate::arch::interrupts::user_selectors();
     let mut context = UserContext {
         frame: TrapFrame {
@@ -273,22 +290,25 @@ pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool) -> O
         if kind == 0 {
             break status;
         }
+        if kind == 3 {
+            return Execution::ReplaceImage;
+        }
         if let Some(signal) = on_suspend(kind == 2) {
             let exit = Exit::Signal(signal);
             LAST_EXIT.store(exit.status(), Ordering::SeqCst);
-            return exit;
+            return Execution::Exited(exit);
         }
     };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
     LAST_EXIT.store(status, Ordering::SeqCst);
-    match LAST_FAULT.load(Ordering::SeqCst) {
+    Execution::Exited(match LAST_FAULT.load(Ordering::SeqCst) {
         0 => Exit::Status(status),
         4 => Exit::Fault(Fault::IllegalInstruction),
         8 => Exit::Fault(Fault::Arithmetic),
         11 => Exit::Fault(Fault::MemoryAccess),
         _ => unreachable!("invalid fault classification"),
-    }
+    })
 }
 
 pub fn abort_on_fault(fault: Fault) -> ! {
@@ -434,6 +454,16 @@ extern "C" fn generic_syscall_dispatch(
             Ok(path) => crate::process::spawn_child(&path).unwrap_or(ENOENT),
             Err(error) => error,
         },
+        SYS_EXEC => {
+            let path = match user_path(arg0, arg1) {
+                Ok(path) => path,
+                Err(error) => return error,
+            };
+            match crate::process::queue_exec(path) {
+                Ok(()) => EXEC_SENTINEL,
+                Err(error) => error,
+            }
+        }
         SYS_WAIT => {
             let Ok(parent) = crate::process::current_pid() else {
                 return ECHILD;

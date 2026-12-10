@@ -63,7 +63,7 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
     let args = args.trim_start();
     match command {
         "" => return,
-        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append reboot halt exit\r\n"),
+        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append exec reboot halt exit\r\n"),
         "echo" => {
             print(args.as_bytes());
             print(b"\r\n");
@@ -86,6 +86,13 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
         "reboot" => report(call(SYS_POWER, 1, 0, 0)),
         "halt" | "shutdown" => report(call(SYS_POWER, 0, 0, 0)),
         "exit" => exit(0),
+        "exec" => {
+            let mut path = [0; PATH_CAPACITY];
+            match normalize(&cwd[..*cwd_len], args.as_bytes(), &mut path) {
+                Some(length) if !args.is_empty() => report(path_call(SYS_EXEC, &path[..length], 0)),
+                _ => print(b"generic: invalid executable path\r\n"),
+            }
+        }
         "cd" | "ls" | "cat" | "mkdir" | "touch" | "rm" | "write" | "append" => {
             let (argument, text) = match command {
                 "write" | "append" => args.split_once(' ').unwrap_or((args, "")),

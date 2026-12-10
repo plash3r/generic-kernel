@@ -30,6 +30,7 @@ pub const SYS_MPROTECT: u64 = 23;
 pub const SYS_BRK: u64 = 24;
 pub const SYS_PIPE: u64 = 25;
 pub const SYS_KILL: u64 = 26;
+pub const SYS_EXEC: u64 = 27;
 
 pub const SIGKILL: u64 = 9;
 pub const SIGTERM: u64 = 15;

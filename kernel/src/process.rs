@@ -1,4 +1,4 @@
-use crate::arch::user::Exit;
+use crate::arch::user::{Execution, Exit};
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use generic_uapi::*;
@@ -56,6 +56,7 @@ struct Process {
     credentials: Credentials,
     exit: Option<Exit>,
     pending_signal: Option<u8>,
+    pending_image: Option<Program>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,39 +156,59 @@ pub fn init_probe() {
 }
 
 fn run_process(pid: u64) {
-    let (entry, stack_top, process_space, is_gui) = {
-        let mut processes = PROCESSES.lock();
-        let process = processes
-            .iter_mut()
-            .find(|process| process.pid == pid)
-            .expect("scheduled userspace process disappeared");
-        assert_eq!(process.state, ProcessState::Ready);
-        process.state = ProcessState::Running;
-        (
-            process.entry,
-            process.stack_top,
-            process
-                .address_space
-                .as_ref()
-                .expect("process owns its address space")
-                .handle(),
-            process.name == "/bin/generic-gui",
-        )
-    };
-    if is_gui {
-        crate::arch::input::drain();
-        crate::log!(
-            "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
-            pid,
-            entry,
-            process_space.root
-        );
-    }
+    let exit = loop {
+        if let Some(signal) = take_signal(pid) {
+            break Exit::Signal(signal);
+        }
 
-    let exit = take_signal(pid).map_or_else(
-        || run_user(pid, entry, stack_top, kernel_space(), process_space),
-        Exit::Signal,
-    );
+        let (entry, stack_top, process_space, is_gui) = {
+            let mut processes = PROCESSES.lock();
+            let process = processes
+                .iter_mut()
+                .find(|process| process.pid == pid)
+                .expect("scheduled userspace process disappeared");
+            process.state = ProcessState::Running;
+            (
+                process.entry,
+                process.stack_top,
+                process
+                    .address_space
+                    .as_ref()
+                    .expect("process owns its address space")
+                    .handle(),
+                process.name == "/bin/generic-gui",
+            )
+        };
+        if is_gui {
+            crate::arch::input::drain();
+            crate::log!(
+                "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
+                pid,
+                entry,
+                process_space.root
+            );
+        }
+
+        match run_user(pid, entry, stack_top, kernel_space(), process_space) {
+            Execution::Exited(exit) => break exit,
+            Execution::ReplaceImage => {
+                let mut processes = PROCESSES.lock();
+                let process = processes
+                    .iter_mut()
+                    .find(|process| process.pid == pid)
+                    .expect("exec process disappeared");
+                let program = process
+                    .pending_image
+                    .take()
+                    .expect("exec requires a loaded image");
+                process.name = program.name;
+                process.entry = program.entry;
+                process.cr3 = program.address_space.handle().root;
+                // The old CR3 is inactive after run_user returned to the scheduler.
+                process.address_space = Some(program.address_space);
+            }
+        }
+    };
 
     let mut processes = PROCESSES.lock();
     let process = processes
@@ -284,7 +305,7 @@ pub fn fault_smoke_test() {
 #[cfg(feature = "smoke")]
 mod preemption_smoke {
     use super::*;
-    use crate::arch::user::Exit;
+    use crate::arch::user::{Execution, Exit};
 
     static LONG_STARTED: AtomicBool = AtomicBool::new(false);
     static LONG_DONE: AtomicBool = AtomicBool::new(false);
@@ -335,20 +356,42 @@ fn run_program(path: &str, stack_pages: u64) -> Result<Exit, &'static str> {
     Ok(exit)
 }
 
+struct Program {
+    name: String,
+    entry: u64,
+    address_space: crate::mm::UserAddressSpace,
+}
+
+fn prepare_program(name: String, stack_pages: u64) -> Result<Program, &'static str> {
+    let bytes =
+        crate::vfs::read_executable(&name).map_err(|_| "could not read userspace program")?;
+    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
+    let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
+    load_image(&image, &mut address_space)?;
+    for page in 1..=stack_pages {
+        address_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
+    }
+    Ok(Program {
+        name,
+        entry: image.entry(),
+        address_space,
+    })
+}
+
+pub fn queue_exec(path: String) -> Result<(), u64> {
+    let image = prepare_program(path, 16).map_err(|_| ENOENT)?;
+    with_current(|process| {
+        process.pending_image = Some(image);
+        Ok(())
+    })
+}
+
 fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'static str> {
     if PROCESSES.lock().len() >= MAX_PROCESSES {
         return Err("process table is full");
     }
-    let bytes =
-        crate::vfs::read_executable(path).map_err(|_| "could not read userspace program")?;
-    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
-    let mut process_space = crate::mm::UserAddressSpace::new(kernel_space())?;
-    let process_root = process_space.handle().root;
-    load_image(&image, &mut process_space)?;
-    for page in 1..=stack_pages {
-        process_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
-    }
-
+    let program = prepare_program(String::from(path), stack_pages)?;
+    let process_root = program.address_space.handle().root;
     let mut processes = PROCESSES.lock();
     processes
         .try_reserve(1)
@@ -375,16 +418,17 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
     processes.push(Process {
         pid,
         parent,
-        name: String::from(path),
+        name: program.name,
         state: ProcessState::Ready,
-        entry: image.entry(),
+        entry: program.entry,
         cr3: process_root,
-        address_space: Some(process_space),
+        address_space: Some(program.address_space),
         stack_top: USER_STACK_TOP,
         fds,
         credentials,
         exit: None,
         pending_signal: None,
+        pending_image: None,
     });
     Ok(pid)
 }
@@ -395,7 +439,7 @@ fn run_user(
     stack_top: u64,
     kernel: crate::mm::AddressSpace,
     user: crate::mm::AddressSpace,
-) -> crate::arch::user::Exit {
+) -> Execution {
     fn activate(pid: u64, space: crate::mm::AddressSpace) {
         crate::mm::activate_address_space(space).expect("process CR3 is valid");
         CURRENT_PID.store(pid, Ordering::SeqCst);
