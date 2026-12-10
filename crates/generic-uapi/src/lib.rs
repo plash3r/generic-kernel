@@ -51,6 +51,7 @@ pub const SYS_FUTEX_WAKE: u64 = 43;
 pub const SYS_STAT_PERMISSIONS: u64 = 44;
 pub const SYS_CHMOD: u64 = 45;
 pub const SYS_CHOWN: u64 = 46;
+pub const SYS_INPUT_FLUSH: u64 = 47;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]

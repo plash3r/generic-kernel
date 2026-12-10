@@ -184,7 +184,7 @@ fn run_process(tid: u64) {
             .pid
     };
     let (exit, group) = loop {
-        let (entry, stack_top, process_space, is_gui, saved_context) = {
+        let (entry, stack_top, process_space, saved_context) = {
             let mut processes = PROCESSES.lock();
             let process = processes
                 .iter_mut()
@@ -204,20 +204,9 @@ fn run_process(tid: u64) {
                     .as_ref()
                     .expect("process owns its address space")
                     .handle(),
-                tid == pid && process.name == "/bin/generic-gui" && saved.is_none(),
                 saved,
             )
         };
-        if is_gui {
-            crate::drivers::input::drain();
-            crate::log!(
-                "[ok] launching Generic GUI: pid={} entry={:#x} CR3={:#x}\n",
-                pid,
-                entry,
-                process_space.root
-            );
-        }
-
         match run_user(pid, tid, entry, stack_top, process_space, saved_context) {
             Execution::Exited(exit) => break (exit, true),
             Execution::ThreadExited(code) => break (Exit::Status(code), false),

@@ -220,6 +220,13 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
                 Err(_) => EINVAL,
             }
         }
+        SYS_INPUT_FLUSH => {
+            if let Err(error) = crate::process::require_root() {
+                return error;
+            }
+            crate::drivers::input::drain();
+            0
+        }
         SYS_INPUT_POLL => {
             if let Err(error) = crate::process::require_root() {
                 return error;

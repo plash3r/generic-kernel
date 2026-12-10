@@ -18,6 +18,10 @@ parser.add_argument(
     help="boot a normal GUI-enabled image and require the first userspace desktop frame",
 )
 parser.add_argument("--shell-smoke", action="store_true", help="test the normal serial shell")
+parser.add_argument(
+    "--expect-gui-fallback", action="store_true",
+    help="disable VGA and require the GUI-enabled image to fall back to the serial shell",
+)
 parser.add_argument("--rootfs", action="store_true", help="use the persistent-root boot image")
 parser.add_argument(
     "--expect-root", choices=("write", "recover", "fallback"),
@@ -56,6 +60,8 @@ if args.smoke and args.debug:
     parser.error("--smoke and --debug are mutually exclusive")
 if args.shell_smoke and any((args.smoke, args.debug, args.graphical, args.gui_smoke, args.iso)):
     parser.error("--shell-smoke uses a normal headless UEFI boot")
+if args.expect_gui_fallback and (not args.shell_smoke or args.rootfs):
+    parser.error("--expect-gui-fallback requires --shell-smoke with the normal GUI-enabled image")
 if args.rootfs and any((args.smoke, args.debug, args.iso, args.gui_smoke, args.storage, args.expect_storage)):
     parser.error("--rootfs uses the separate normal UEFI image")
 if args.expect_root and not (args.rootfs and args.shell_smoke):
@@ -169,6 +175,8 @@ if storage is None:
 
 if not args.graphical:
     cmd += ["-display", "none"]
+if args.expect_gui_fallback:
+    cmd += ["-vga", "none"]
 if args.debug:
     cmd += ["-S", "-gdb", "tcp:127.0.0.1:1234"]
 
@@ -176,7 +184,12 @@ if args.shell_smoke:
     output = bytearray()
     position = 0
     deadline = time.monotonic() + 40
-    log_path = root / "build" / (f"root-{args.expect_root}.log" if args.expect_root else "shell-smoke.log")
+    log_name = "shell-smoke.log"
+    if args.expect_gui_fallback:
+        log_name = "gui-fallback-smoke.log"
+    elif args.expect_root:
+        log_name = f"root-{args.expect_root}.log"
+    log_path = root / "build" / log_name
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
             with selectors.DefaultSelector() as watch:
@@ -206,6 +219,10 @@ if args.shell_smoke:
                 elif args.expect_root:
                     expect(b"[ok] VFS root=genericfs,")
                 expect(b"GENERIC USER: init PID 1 started")
+                if args.expect_gui_fallback:
+                    expect(b"GENERIC USER: PID 1 launching graphical service")
+                    expect(b"GENERIC GUI: display ABI unavailable")
+                    expect(b"GENERIC USER: graphical service exited")
                 expect(b"generic:/# ")
                 if args.expect_root == "write":
                     command(b"write /etc/root-smoke persistent", b"generic:/# ")
@@ -239,7 +256,9 @@ if args.shell_smoke:
             vm.wait(timeout=5)
             log_path.write_bytes(output)
 
-    if args.expect_root:
+    if args.expect_gui_fallback:
+        print("GUI fallback smoke PASSED: PID 1 started the serial shell after GUI exit")
+    elif args.expect_root:
         print(f"Persistent-root smoke PASSED ({args.expect_root})")
     else:
         print("Shell smoke PASSED: PID 1 started and restarted the userspace shell")
@@ -264,12 +283,15 @@ if args.gui_smoke:
     sys.stdout.buffer.write(output)
 
     required = [
-        b"[ok] launching Generic GUI:",
+        b"GENERIC USER: init PID 1 started",
+        b"GENERIC USER: PID 1 launching graphical service",
         b"GENERIC GUI: userspace display server starting",
         b"GENERIC GUI: desktop presented; input loop active",
     ]
+    positions = [output.find(marker) for marker in required]
     if (
-        any(marker not in output for marker in required)
+        -1 in positions
+        or positions != sorted(positions)
         or b"GENERIC: PANIC" in output
         or b"GENERIC GUI: panic" in output
     ):

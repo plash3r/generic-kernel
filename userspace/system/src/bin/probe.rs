@@ -73,7 +73,9 @@ extern "C" fn generic_main() -> ! {
     verify_storage();
     verify_permissions();
 
+    assert_eq!(call(SYS_INPUT_FLUSH, 0, 0, 0), 0);
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
+    assert_eq!(call(SYS_INPUT_FLUSH, 0, 0, 0), EPERM);
     assert_eq!(call(SYS_GET_ID, 0, 0, 0), 1000);
     assert_eq!(call(SYS_GET_ID, 1, 0, 0), 1001);
     assert_eq!(call(SYS_SET_IDS, 0, 0, 0), EPERM);

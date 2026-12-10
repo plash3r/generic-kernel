@@ -8,8 +8,13 @@ core::arch::global_asm!(".global _start", "_start:", "call generic_main", "ud2",
 #[no_mangle]
 extern "C" fn generic_main() -> ! {
     print(b"GENERIC USER: init PID 1 started\n");
-    if wait_for_service(b"/bin/generic-gui").is_some() {
-        print(b"GENERIC USER: graphical service exited\n");
+    let graphical_service = b"/bin/generic-gui";
+    if path_call(SYS_KIND, graphical_service, 0) == 1 {
+        call(SYS_INPUT_FLUSH, 0, 0, 0);
+        print(b"GENERIC USER: PID 1 launching graphical service\n");
+        if wait_for_service(graphical_service).is_some() {
+            print(b"GENERIC USER: graphical service exited\n");
+        }
     }
     loop {
         if wait_for_service(b"/bin/sh").is_none() {
