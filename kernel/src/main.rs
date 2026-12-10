@@ -50,6 +50,7 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     // Keep generic allocation policy separate from x86_64 page-table mechanics:
     // mm owns the PMM/heap policy, arch::memory owns active page-table access.
     mm::init(info);
+    process::init();
 
     let block_device = match drivers::block::virtio_blk::VirtioBlock::probe() {
         Ok(Some(device)) => Some(alloc::boxed::Box::new(device)
@@ -67,7 +68,6 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     // PS/2 event queues and start the first Generic system timer.
     arch::platform::init(info);
     sched::init();
-    process::init();
 
     #[cfg(feature = "smoke")]
     sched::smoke_test();

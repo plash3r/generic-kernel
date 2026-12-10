@@ -26,7 +26,8 @@
 6. Recontrol userspace runtime: no_std Generic runtime, stable syscall ABI,
    process exit, byte/string output, allocation and panic path.
 7. Storage — GenericFS v1, GPT/MBR partition views, an explicit image
-   formatter and mounted tmpfs/devfs/procfs/sysfs are in place. Remaining:
+   formatter, opt-in persistent GenericFS root and mounted tmpfs/devfs/procfs/sysfs
+   are in place. Remaining:
    GenericFS v2 migration, ext2/ext4/FAT32, full inode permissions, journaling,
    page cache/writeback and more block transports.
 8. User environment: shell, utilities, IPC and system services.

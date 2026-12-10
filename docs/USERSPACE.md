@@ -52,6 +52,25 @@ The emergency COM1 console handles init startup or exit failures. The debug
 image additionally provides the legacy framebuffer diagnostics as an init
 failure fallback.
 
+To boot a persistent GenericFS root in QEMU, create a root image and build
+the separate boot image:
+
+```sh
+bash scripts/rootfs.sh create
+bash scripts/rootfs.sh boot
+python3 scripts/run.py --rootfs
+```
+
+The boot image selects the entire attached VirtIO disk by default.
+`bash scripts/rootfs.sh boot N` selects partition number `N` from its GPT or MBR.
+Use `--storage-image` to attach that disk. The root needs `/bin/init`,
+`/bin/sh` and the standard mount-point directories. The build-time selector
+is carried in the boot ramdisk header. The kernel checks the disk and loads
+the two executables for validation before selecting the root. Missing or
+invalid roots fall back to the boot ramdisk without writing to the rejected
+device. The standard boot image still uses ramfs with storage under `/mnt`.
+`/tmp`, `/dev`, `/proc` and `/sys` are separate mounts in both boot modes.
+
 The native anonymous VM calls are `mmap(hint, length, prot)`,
 `munmap(address, length)`, `mprotect(address, length, prot)` and
 `brk(address)`. Anonymous ranges are populated with zeroed pages on demand.

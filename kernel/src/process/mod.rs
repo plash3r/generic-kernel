@@ -523,17 +523,29 @@ struct Program {
 fn prepare_program(name: String, stack_pages: u64) -> Result<Program, &'static str> {
     let bytes =
         crate::fs::read_executable(&name).map_err(|_| "could not read userspace program")?;
-    let image = ElfImage::parse(&bytes).map_err(|_| "invalid userspace ELF")?;
+    let (entry, address_space) = load_program(&bytes, stack_pages)?;
+    Ok(Program {
+        name,
+        entry,
+        address_space,
+    })
+}
+
+pub fn validate_executable(bytes: &[u8]) -> Result<(), &'static str> {
+    load_program(bytes, 16).map(|_| ())
+}
+
+fn load_program(
+    bytes: &[u8],
+    stack_pages: u64,
+) -> Result<(u64, crate::mm::UserAddressSpace), &'static str> {
+    let image = ElfImage::parse(bytes).map_err(|_| "invalid userspace ELF")?;
     let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
     load_image(&image, &mut address_space)?;
     for page in 1..=stack_pages {
         address_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
     }
-    Ok(Program {
-        name,
-        entry: image.entry(),
-        address_space,
-    })
+    Ok((image.entry(), address_space))
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {

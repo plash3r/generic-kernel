@@ -2,6 +2,7 @@ use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use kernel_core::{
     block::BlockDevice,
     genericfs::GenericFs,
+    initramfs::{boot_options, create_system_directories, unpack, SYSTEM_DIRECTORIES},
     partition::{discover, PartitionDevice},
     vfs::{
         normalize_path, DirEntry, Metadata, MountInfo, NodeKind, OpenNode, RamFs, Vfs, VfsError,
@@ -15,21 +16,37 @@ mod virtual_fs;
 static VFS: Mutex<Option<Vfs>> = Mutex::new(None);
 
 pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
-    let mut vfs = Vfs::new(Box::new(RamFs::new()));
-
-    for path in [
-        "/bin", "/dev", "/etc", "/home", "/mnt", "/proc", "/sys", "/tmp", "/vol",
-    ] {
-        vfs.create_dir(path)
-            .unwrap_or_else(|error| panic!("failed to create {path}: {error}"));
-    }
-
-    let initramfs_files =
-        self::initramfs::unpack(archive, &mut vfs).expect("failed to unpack Generic initramfs");
-    crate::log!(
-        "[ok] initramfs {} files loaded into root ramfs\n",
-        initramfs_files
-    );
+    let has_block_device = block_device.is_some();
+    let (root_partition, archive) = boot_options(archive).expect("invalid root boot configuration");
+    let (disk_root, data_device) = match root_partition {
+        Some(partition) => {
+            let root = block_device
+                .ok_or(VfsError::NotFound)
+                .and_then(|device| open_disk_root(device, partition));
+            let root = match root {
+                Ok(vfs) => Some(vfs),
+                Err(error) => {
+                    crate::log!(
+                        "[warn] persistent root rejected: {}; booting initramfs\n",
+                        error
+                    );
+                    None
+                }
+            };
+            (root, None)
+        }
+        None => (None, block_device),
+    };
+    let (mut vfs, root_name) = match disk_root {
+        Some(vfs) => (vfs, "genericfs"),
+        None => {
+            let mut vfs = Vfs::new(Box::new(RamFs::new()));
+            create_system_directories(&mut vfs).expect("failed to create boot directories");
+            let files = unpack(archive, &mut vfs).expect("failed to unpack Generic initramfs");
+            crate::log!("[ok] initramfs {} files loaded into root ramfs\n", files);
+            (vfs, "ramfs")
+        }
+    };
 
     for (name, filesystem) in [
         (
@@ -41,7 +58,7 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
         (
             "/sys",
             Box::new(virtual_fs::VirtualFs::Sys {
-                block_device: block_device.is_some(),
+                block_device: has_block_device,
             }),
         ),
     ] {
@@ -52,20 +69,54 @@ pub fn init(block_device: Option<Box<dyn BlockDevice>>, archive: &[u8]) {
     #[cfg(feature = "smoke")]
     verify_ramfs(&mut vfs);
 
-    if let Some(device) = block_device {
+    if let Some(device) = data_device {
         mount_storage(&mut vfs, device);
-    } else {
+    } else if root_partition.is_none() {
         crate::log!("[warn] no virtio block device; persistent /mnt not mounted\n");
     }
 
     crate::log!(
-        "[ok] VFS root=ramfs, {} mount(s), pathname/create/read/write/remove\n",
+        "[ok] VFS root={}, {} mount(s), pathname/create/read/write/remove\n",
+        root_name,
         vfs.mounts().len()
     );
 
     let mut global = VFS.lock();
     assert!(global.is_none(), "VFS initialized twice");
     *global = Some(vfs);
+}
+
+fn open_disk_root(device: Box<dyn BlockDevice>, number: u32) -> Result<Vfs, VfsError> {
+    let partitions = discover(&*device).map_err(|_| VfsError::CorruptFilesystem)?;
+    let device: Box<dyn BlockDevice> = match (number, partitions) {
+        (0, None) => device,
+        (0, Some(_)) | (_, None) => return Err(VfsError::NotFound),
+        (number, Some(partitions)) => {
+            let partition = partitions
+                .into_iter()
+                .find(|entry| entry.number == number)
+                .ok_or(VfsError::NotFound)?;
+            Box::new(
+                PartitionDevice::new(Arc::from(device), partition)
+                    .map_err(|_| VfsError::CorruptFilesystem)?,
+            )
+        }
+    };
+    let vfs = Vfs::new(Box::new(GenericFs::mount(device)?));
+    for path in SYSTEM_DIRECTORIES {
+        if vfs.metadata(path)?.kind != NodeKind::Directory {
+            return Err(VfsError::NotDirectory);
+        }
+    }
+    for path in ["/bin/init", "/bin/sh"] {
+        let bytes = executable_bytes(&vfs, path)?;
+        crate::process::validate_executable(&bytes).map_err(|_| VfsError::CorruptFilesystem)?;
+    }
+    crate::log!(
+        "[ok] GenericFS mounted as persistent root (device selector {})\n",
+        number
+    );
+    Ok(vfs)
 }
 
 fn mount_storage(vfs: &mut Vfs, device: Box<dyn BlockDevice>) {
@@ -182,26 +233,28 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>, VfsError> {
 }
 
 pub fn read_executable(path: &str) -> Result<Vec<u8>, VfsError> {
+    with_vfs(|vfs| executable_bytes(vfs, path))
+}
+
+fn executable_bytes(vfs: &Vfs, path: &str) -> Result<Vec<u8>, VfsError> {
     const MAX_ELF_BYTES: usize = 256 * 1024;
-    with_vfs(|vfs| {
-        let metadata = vfs.metadata(path)?;
-        if metadata.kind != NodeKind::File {
-            return Err(VfsError::IsDirectory);
-        }
-        let length = usize::try_from(metadata.len).map_err(|_| VfsError::OffsetOverflow)?;
-        if length > MAX_ELF_BYTES {
-            return Err(VfsError::NoSpace);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| VfsError::NoSpace)?;
-        bytes.resize(length, 0);
-        if vfs.read(path, 0, &mut bytes)? != length {
-            return Err(VfsError::Io);
-        }
-        Ok(bytes)
-    })
+    let metadata = vfs.metadata(path)?;
+    if metadata.kind != NodeKind::File {
+        return Err(VfsError::IsDirectory);
+    }
+    let length = usize::try_from(metadata.len).map_err(|_| VfsError::OffsetOverflow)?;
+    if length > MAX_ELF_BYTES {
+        return Err(VfsError::NoSpace);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| VfsError::NoSpace)?;
+    bytes.resize(length, 0);
+    if vfs.read(path, 0, &mut bytes)? != length {
+        return Err(VfsError::Io);
+    }
+    Ok(bytes)
 }
 
 pub fn read_file(path: &str) -> Result<Vec<u8>, VfsError> {

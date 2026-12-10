@@ -18,6 +18,11 @@ parser.add_argument(
     help="boot a normal GUI-enabled image and require the first userspace desktop frame",
 )
 parser.add_argument("--shell-smoke", action="store_true", help="test the normal serial shell")
+parser.add_argument("--rootfs", action="store_true", help="use the persistent-root boot image")
+parser.add_argument(
+    "--expect-root", choices=("write", "recover", "fallback"),
+    help="test persistent root or initramfs fallback in the serial shell",
+)
 parser.add_argument("--debug", action="store_true", help="wait for GDB on localhost:1234")
 parser.add_argument(
     "--graphical",
@@ -49,8 +54,14 @@ args = parser.parse_args()
 
 if args.smoke and args.debug:
     parser.error("--smoke and --debug are mutually exclusive")
-if args.shell_smoke and any((args.smoke, args.debug, args.graphical, args.gui_smoke, args.iso, args.storage, args.storage_image)):
-    parser.error("--shell-smoke uses the normal UEFI image without additional devices")
+if args.shell_smoke and any((args.smoke, args.debug, args.graphical, args.gui_smoke, args.iso)):
+    parser.error("--shell-smoke uses a normal headless UEFI boot")
+if args.rootfs and any((args.smoke, args.debug, args.iso, args.gui_smoke, args.storage, args.expect_storage)):
+    parser.error("--rootfs uses the separate normal UEFI image")
+if args.expect_root and not (args.rootfs and args.shell_smoke):
+    parser.error("--expect-root requires --rootfs and --shell-smoke")
+if args.shell_smoke and (args.storage or args.storage_image) and not args.rootfs:
+    parser.error("--shell-smoke accepts an extra storage image only for --rootfs")
 if args.gui_smoke and (args.smoke or args.debug or args.graphical):
     parser.error("--gui-smoke cannot be combined with --smoke, --debug or --graphical")
 if args.gui_smoke and (args.iso or args.bios or args.storage or args.storage_image):
@@ -64,6 +75,8 @@ if args.storage and args.storage_image:
 storage = args.storage_image
 if args.storage:
     storage = root / "build" / "generic-storage.img"
+elif args.rootfs and storage is None:
+    storage = root / "build" / "generic-rootfs.img"
 if args.expect_storage and storage is None:
     parser.error("--expect-storage requires a storage image")
 if args.expect_storage and (args.graphical or args.debug):
@@ -99,7 +112,11 @@ mode = "smoke" if args.smoke else "debug" if args.debug else "release"
 stem = "generic" if mode == "release" else f"generic-{mode}"
 builder = "build-iso.sh" if args.iso else "build.sh"
 image = root / "build" / (f"{stem}.iso" if args.iso else f"{stem}-uefi.img")
-if not image.is_file():
+if args.rootfs:
+    image = root / "build" / "generic-root-uefi.img"
+    if not image.is_file():
+        sys.exit("build the persistent-root boot image first: bash scripts/rootfs.sh boot")
+elif not image.is_file():
     sys.exit(f"build the image first: bash scripts/{builder} {mode}")
 
 cmd = [
@@ -159,7 +176,7 @@ if args.shell_smoke:
     output = bytearray()
     position = 0
     deadline = time.monotonic() + 40
-    log_path = root / "build" / "shell-smoke.log"
+    log_path = root / "build" / (f"root-{args.expect_root}.log" if args.expect_root else "shell-smoke.log")
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
             with selectors.DefaultSelector() as watch:
@@ -183,8 +200,23 @@ if args.shell_smoke:
                     vm.stdin.flush()
                     expect(marker)
 
+                if args.expect_root == "fallback":
+                    expect(b"[warn] persistent root rejected:")
+                    expect(b"[ok] VFS root=ramfs,")
+                elif args.expect_root:
+                    expect(b"[ok] VFS root=genericfs,")
                 expect(b"GENERIC USER: init PID 1 started")
                 expect(b"generic:/# ")
+                if args.expect_root == "write":
+                    command(b"write /etc/root-smoke persistent", b"generic:/# ")
+                    command(b"cat /etc/root-smoke", b"persistentgeneric:/# ")
+                    command(b"write /tmp/root-smoke temporary", b"generic:/# ")
+                elif args.expect_root == "recover":
+                    command(b"cat /etc/root-smoke", b"persistentgeneric:/# ")
+                    listing = position
+                    command(b"ls /tmp", b"generic:/# ")
+                    if b"root-smoke" in output[listing:position]:
+                        raise RuntimeError("tmpfs retained a file across reboot")
                 command(b"mkdir /tmp/foundation", b"generic:/# ")
                 command(b"cd /tmp/foundation", b"generic:/tmp/foundation# ")
                 command(b"write state.txt first", b"generic:/tmp/foundation# ")
@@ -203,7 +235,10 @@ if args.shell_smoke:
             vm.wait(timeout=5)
             log_path.write_bytes(output)
 
-    print("Shell smoke PASSED: PID 1 started and restarted the userspace shell")
+    if args.expect_root:
+        print(f"Persistent-root smoke PASSED ({args.expect_root})")
+    else:
+        print("Shell smoke PASSED: PID 1 started and restarted the userspace shell")
     sys.exit(0)
 
 if args.gui_smoke:

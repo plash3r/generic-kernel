@@ -1,6 +1,7 @@
 use kernel_core::{
     block::{BlockDevice, BlockError, SECTOR_SIZE},
     genericfs::GenericFs,
+    initramfs::{create_system_directories, unpack},
     vfs::Vfs,
 };
 use std::{
@@ -50,11 +51,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let path =
         PathBuf::from(args.next().ok_or(
-            "usage: mkfs.genericfs IMAGE (--size-bytes BYTES | --force) [--smoke-fixture]",
+            "usage: mkfs.genericfs IMAGE (--size-bytes BYTES | --force) [--smoke-fixture | --initramfs GIR]",
         )?);
     let mut size = None;
     let mut force = false;
     let mut smoke_fixture = false;
+    let mut initramfs = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--size-bytes") if size.is_none() => {
@@ -67,9 +69,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some("--force") if !force => force = true,
             Some("--smoke-fixture") if !smoke_fixture => smoke_fixture = true,
+            Some("--initramfs") if initramfs.is_none() => {
+                initramfs = Some(PathBuf::from(args.next().ok_or("missing initramfs path")?));
+            }
             _ => return Err(format!("invalid option: {}", arg.to_string_lossy()).into()),
         }
     }
+
+    if initramfs.is_some() && (force || smoke_fixture) {
+        return Err("--initramfs requires a new image and conflicts with --smoke-fixture".into());
+    }
+    let archive = initramfs.map(fs::read).transpose()?;
 
     let (file, sectors) = match (force, size) {
         (false, Some(bytes)) => {
@@ -103,8 +113,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sectors,
     }))
     .map_err(|error| error.to_string())?;
+    let mut vfs = Vfs::new(Box::new(fs));
+    if let Some(archive) = archive {
+        create_system_directories(&mut vfs).map_err(|error| error.to_string())?;
+        unpack(&archive, &mut vfs).map_err(|error| error.to_string())?;
+    }
     if smoke_fixture {
-        let mut vfs = Vfs::new(Box::new(fs));
         let path = "/.generic-smoke-fixture";
         vfs.create_file(path).map_err(|error| error.to_string())?;
         vfs.write(path, 0, b"generic-storage-smoke-v1")

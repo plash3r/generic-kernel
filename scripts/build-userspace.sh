@@ -51,5 +51,10 @@ else
     fi
   fi
 fi
-python3 tools/initramfs.py initramfs "$out/initramfs.gir" "${binaries[@]}"
-printf '%s\n' "$out/initramfs.gir"
+archive="$out/initramfs.gir"
+if [[ -n "${GENERIC_ROOT_PARTITION:-}" ]]; then
+  binaries+=(--root-partition "$GENERIC_ROOT_PARTITION")
+  archive="$out/persistent-boot.gir"
+fi
+python3 tools/initramfs.py initramfs "$archive" "${binaries[@]}"
+printf '%s\n' "$archive"

@@ -8,6 +8,7 @@ extern crate std;
 pub mod block;
 pub mod elf;
 pub mod genericfs;
+pub mod initramfs;
 pub mod page_tables;
 pub mod partition;
 pub mod physical;

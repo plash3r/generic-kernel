@@ -23,6 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--root-partition", type=int, help="select the root disk (0) or partition number")
     parser.add_argument("--init", type=Path)
     parser.add_argument("--gui", type=Path)
     parser.add_argument("--binary", nargs=2, action="append", default=[], metavar=("NAME", "ELF"))
@@ -38,7 +39,12 @@ def main():
             raise ValueError(f"invalid binary name: {name}")
         entries.append((f"bin/{name}", 1, Path(source).read_bytes()))
 
-    archive = bytearray(b"GIR1")
+    archive = bytearray()
+    if args.root_partition is not None:
+        if not 0 <= args.root_partition <= 0xFFFFFFFF:
+            parser.error("--root-partition must be an unsigned 32-bit integer")
+        archive.extend(struct.pack("<4sI", b"GIRR", args.root_partition))
+    archive.extend(b"GIR1")
     names = set()
     for name, kind, data in entries:
         if name in names:
