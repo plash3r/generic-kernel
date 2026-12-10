@@ -47,6 +47,8 @@ extern "C" fn generic_main() -> ! {
 
     verify_vm();
 
+    verify_ipc();
+
     assert_eq!(call(SYS_SET_IDS, 1000, 1001, 0), 0);
     assert_eq!(call(SYS_GET_ID, 0, 0, 0), 1000);
     assert_eq!(call(SYS_GET_ID, 1, 0, 0), 1001);
@@ -102,8 +104,61 @@ fn verify_vm() {
     print(b"GENERIC UAPI: demand paging and VMA permissions verified\n");
 }
 
+fn verify_ipc() {
+    let mut pipe = [0u64; 2];
+    assert_eq!(call(SYS_PIPE, pipe.as_mut_ptr() as u64, 0, 0), 0);
+    let [reader, writer] = pipe;
+    let mut buffer = [0u8; 8];
+    assert_eq!(read(SYS_READ, reader, &mut buffer), EAGAIN);
+    assert_eq!(write(writer, b"pipe"), 4);
+    let duplicate = call(SYS_DUP, writer, 0, 0);
+    assert!(!is_error(duplicate));
+    release_fd(writer);
+    assert_eq!(read(SYS_READ, reader, &mut buffer), 4);
+    assert_eq!(&buffer[..4], b"pipe");
+    assert_eq!(read(SYS_READ, reader, &mut buffer), EAGAIN);
+    release_fd(duplicate);
+    assert_eq!(read(SYS_READ, reader, &mut buffer), 0);
+    release_fd(reader);
+
+    assert_eq!(call(SYS_PIPE, pipe.as_mut_ptr() as u64, 0, 0), 0);
+    release_fd(pipe[0]);
+    assert_eq!(write(pipe[1], b"x"), EPIPE);
+    release_fd(pipe[1]);
+
+    let child = path_call(SYS_SPAWN, b"/bin/preempt-long", 0);
+    assert!(!is_error(child));
+    pause();
+    assert_eq!(call(SYS_KILL, child, SIGTERM, 0), 0);
+    let mut status = 0u64;
+    let status_address = &mut status as *mut u64 as u64;
+    loop {
+        match call(SYS_WAIT, child, status_address, 0) {
+            EAGAIN => pause(),
+            pid => {
+                assert_eq!(pid, child);
+                break;
+            }
+        }
+    }
+    assert_eq!(status, 128 + SIGTERM);
+    assert_eq!(call(SYS_WAIT, child, status_address, 0), ECHILD);
+    assert_eq!(call(SYS_KILL, 1, SIGKILL, 0), ENOENT);
+    print(b"GENERIC UAPI: pipe and termination signal verified\n");
+}
+
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    print(b"GENERIC UAPI: probe failed\n");
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    use core::fmt::{self, Write};
+
+    struct Output;
+    impl Write for Output {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            print(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    let _ = writeln!(Output, "GENERIC UAPI: probe failed: {info}");
     exit(1);
 }

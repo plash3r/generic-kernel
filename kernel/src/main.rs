@@ -11,6 +11,7 @@ mod arch;
 mod emergency;
 mod initramfs;
 mod mm;
+mod pipe;
 mod process;
 #[cfg(feature = "diagnostics")]
 mod recontrol;

@@ -27,6 +27,8 @@ enum FdKind {
     Stdout,
     Stderr,
     File(Arc<OpenFile>),
+    PipeReader(Arc<crate::pipe::Endpoint>),
+    PipeWriter(Arc<crate::pipe::Endpoint>),
 }
 
 struct OpenFile {
@@ -53,6 +55,7 @@ struct Process {
     fds: Vec<Option<FdKind>>,
     credentials: Credentials,
     exit: Option<Exit>,
+    pending_signal: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -181,7 +184,10 @@ fn run_process(pid: u64) {
         );
     }
 
-    let exit = run_user(pid, entry, stack_top, kernel_space(), process_space);
+    let exit = take_signal(pid).map_or_else(
+        || run_user(pid, entry, stack_top, kernel_space(), process_space),
+        Exit::Signal,
+    );
 
     let mut processes = PROCESSES.lock();
     let process = processes
@@ -378,6 +384,7 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, &'st
         fds,
         credentials,
         exit: None,
+        pending_signal: None,
     });
     Ok(pid)
 }
@@ -402,7 +409,11 @@ fn run_user(
         } else {
             crate::task::checkpoint();
         }
-        activate(pid, user);
+        let signal = take_signal(pid);
+        if signal.is_none() {
+            activate(pid, user);
+        }
+        signal
     });
     activate(0, kernel);
     exit
@@ -576,6 +587,7 @@ pub fn read_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
             *offset = offset.checked_add(count).ok_or(EIO)?;
             Ok(count)
         }
+        FdKind::PipeReader(reader) => reader.read(buffer),
         _ => Err(EBADF),
     }
 }
@@ -618,8 +630,54 @@ pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
             *offset = next;
             Ok(count)
         }
-        FdKind::Stdin => Err(EBADF),
+        FdKind::PipeWriter(writer) => writer.write(data),
+        FdKind::Stdin | FdKind::PipeReader(_) => Err(EBADF),
     }
+}
+
+pub fn pipe() -> Result<[u64; 2], u64> {
+    let (reader, writer) = crate::pipe::Endpoint::pair()?;
+    with_current(|process| {
+        let read_fd = insert_fd(process, FdKind::PipeReader(reader))?;
+        match insert_fd(process, FdKind::PipeWriter(writer)) {
+            Ok(write_fd) => Ok([read_fd, write_fd]),
+            Err(error) => {
+                process.fds[read_fd as usize] = None;
+                Err(error)
+            }
+        }
+    })
+}
+
+pub fn send_signal(pid: u64, signal: u64) -> Result<u64, u64> {
+    if !matches!(signal, 0 | SIGKILL | SIGTERM) {
+        return Err(EINVAL);
+    }
+    let sender = current_pid().map_err(|_| EPERM)?;
+    let uid = get_id(false)?;
+    let mut processes = PROCESSES.lock();
+    let target = processes
+        .iter_mut()
+        .find(|process| process.pid == pid && process.exit.is_none())
+        .ok_or(ENOENT)?;
+    if (uid != 0 && uid != u64::from(target.credentials.uid))
+        || (pid == 1 && sender != 1 && signal != 0)
+    {
+        return Err(EPERM);
+    }
+    if signal != 0 && target.pending_signal != Some(SIGKILL as u8) {
+        target.pending_signal = Some(signal as u8);
+    }
+    Ok(0)
+}
+
+fn take_signal(pid: u64) -> Option<u8> {
+    PROCESSES
+        .lock()
+        .iter_mut()
+        .find(|process| process.pid == pid)?
+        .pending_signal
+        .take()
 }
 
 pub fn node_is_open(node: OpenNode) -> bool {

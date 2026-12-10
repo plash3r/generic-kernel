@@ -27,6 +27,7 @@ pub enum Fault {
 pub enum Exit {
     Status(u64),
     Fault(Fault),
+    Signal(u8),
 }
 
 impl Exit {
@@ -34,6 +35,7 @@ impl Exit {
         match self {
             Self::Status(status) => status,
             Self::Fault(fault) => 128 + fault as u64,
+            Self::Signal(signal) => 128 + u64::from(signal),
         }
     }
 }
@@ -232,7 +234,7 @@ pub fn diagnostics() -> Diagnostics {
     }
 }
 
-pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool)) -> Exit {
+pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool) -> Option<u8>) -> Exit {
     let (cs, ss) = crate::arch::interrupts::user_selectors();
     let mut context = UserContext {
         frame: TrapFrame {
@@ -271,7 +273,11 @@ pub fn enter(user_rip: u64, user_rsp: u64, mut on_suspend: impl FnMut(bool)) -> 
         if kind == 0 {
             break status;
         }
-        on_suspend(kind == 2);
+        if let Some(signal) = on_suspend(kind == 2) {
+            let exit = Exit::Signal(signal);
+            LAST_EXIT.store(exit.status(), Ordering::SeqCst);
+            return exit;
+        }
     };
 
     assert_eq!(LAST_CPL.load(Ordering::SeqCst), 3);
@@ -395,6 +401,25 @@ extern "C" fn generic_syscall_dispatch(
             })
             .unwrap_or_else(|error| error)
         }
+        SYS_PIPE => {
+            if crate::mm::validate_user_range(arg0, 16, true).is_err() {
+                return EFAULT;
+            }
+            let [reader, writer] = match crate::process::pipe() {
+                Ok(pair) => pair,
+                Err(error) => return error,
+            };
+            let mut pair = [0; 16];
+            pair[..8].copy_from_slice(&reader.to_le_bytes());
+            pair[8..].copy_from_slice(&writer.to_le_bytes());
+            if crate::mm::copy_to_user(arg0, &pair, 16).is_err() {
+                let _ = crate::process::close_fd(reader);
+                let _ = crate::process::close_fd(writer);
+                return EFAULT;
+            }
+            0
+        }
+        SYS_KILL => crate::process::send_signal(arg0, arg1).unwrap_or_else(|error| error),
         SYS_POWER => {
             if let Err(error) = crate::process::require_root() {
                 return error;

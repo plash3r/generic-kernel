@@ -28,6 +28,11 @@ pub const SYS_MMAP: u64 = 21;
 pub const SYS_MUNMAP: u64 = 22;
 pub const SYS_MPROTECT: u64 = 23;
 pub const SYS_BRK: u64 = 24;
+pub const SYS_PIPE: u64 = 25;
+pub const SYS_KILL: u64 = 26;
+
+pub const SIGKILL: u64 = 9;
+pub const SIGTERM: u64 = 15;
 
 pub const PROT_NONE: u64 = 0;
 pub const PROT_READ: u64 = 1;
@@ -55,3 +60,4 @@ pub const EPERM: u64 = (-14i64) as u64;
 pub const EBUSY: u64 = (-15i64) as u64;
 pub const EROFS: u64 = (-16i64) as u64;
 pub const ENOMEM: u64 = (-17i64) as u64;
+pub const EPIPE: u64 = (-18i64) as u64;
