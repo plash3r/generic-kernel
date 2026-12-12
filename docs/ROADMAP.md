@@ -4,8 +4,11 @@
 with a userspace test for blocking, value mismatch and wakeup.
 Generic runs dynamic BusyBox and a Linux test program linked against
 musl and the original zlib from Alpine minirootfs 3.22.8.
-Alpine is the first integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
-subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
+Alpine is the first integration target. The numbered workstreams track kernel
+subsystems. The [Acinity milestones](#acinity-milestones) define delivery order
+for userspace integration, and the [kernel qualification
+milestones](#kernel-qualification-milestones) define parallel work on
+reliability, SMP, storage and physical hardware. Native x128 is independent.
 
 ## Kernel workstreams
 
@@ -66,7 +69,7 @@ delivery.
 
 ## Acinity milestones
 
-All milestones below are planned. Acinity Linux uses Linux and Acinity
+The milestones below include shipped checks and remaining work. Acinity Linux uses Linux and Acinity
 Generic uses the independent Rust Generic kernel. Both distributions should
 share package recipes, system tools and desktop integration. Keep the native
 Generic ABI and optional Generic GUI working throughout.
@@ -99,12 +102,19 @@ Track failures by binary, ABI and missing behavior.
   Run `bash tests/shared_library_smoke.sh`. The archive keeps the original
   /usr/lib/libz.so.1 symlink and its relative target libz.so.1.3.2.
   Generic checks traversal rights and limits a lookup to 40 links.
-- Extend coverage to Linux futexes, permissions,
-  terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,
-  TCP/IP and sockets. Configure DNS, certificates and time in userspace.
-- Import an Alpine rootfs into a test image with a separate Generic boot
-  image. Test a shell first, then Alpine init and OpenRC. Keep disk formatting
-  explicit. Installer ISO compatibility is a separate goal.
+- First, implement Linux private futex wait and wake. Test blocking,
+  mismatched values and wakeup in QEMU. Add Linux thread creation, TLS and
+  clear-child-TID behavior as required by a musl pthread test.
+- Import a pinned Alpine rootfs into a test image with a separate Generic
+  boot image. Verify regular files, symlinks, executable modes and the root
+  mount. Boot a shell first, then Alpine init and OpenRC. Fill Linux ABI gaps
+  found by these tests, including permissions, signals, the console TTY and
+  the required procfs, sysfs and devfs entries. Keep disk formatting explicit.
+  Installer ISO compatibility is a separate goal.
+- Bring up virtio-net, Ethernet and IPv4 with ARP, TCP, UDP and Linux sockets.
+  Use DHCP, DNS and TLS in userspace. Verify a TLS connection and signed
+  package downloads in QEMU. Check the system clock and CA certificates
+  before the first apk test.
 - **Pass** when Generic boots Alpine userspace, OpenRC starts a service,
   `apk update` verifies a signed repository and `apk add bash` installs a
   working shell that still runs after reboot.
@@ -124,7 +134,7 @@ and remove the package without deleting another package's files.
 ### 4. First Linux desktop
 
 - Provide Unix sockets, shared memory, event polling, virtual terminals,
-  evdev and the display interfaces required by Xorg. Package D-Bus, Mesa
+  PTYs with terminal input and resize handling, evdev and the display interfaces required by Xorg. Package D-Bus, Mesa
   software rendering, Xorg and XFCE in userspace.
 - **Pass** when an unprivileged user can sign in to XFCE in QEMU, type in
   a terminal, open a file with the mouse and log out cleanly.
@@ -165,3 +175,54 @@ against measured synchronization bottlenecks. **Pass** when pinned Direct3D
 11 and 12 samples render expected frames through Vulkan and a selected game
 passes launch, input, audio and save/reload checks. Publish per-title results.
 Windows kernel drivers and anti-cheat compatibility remain outside this target.
+
+## Kernel qualification milestones
+
+### Reliability alongside Alpine
+
+- Review syscall argument handling, user-buffer copies and GUI frame and input
+  boundaries. Check page permissions, faults, COW and resource reclamation.
+  Finish section-level kernel W^X and evaluate enabling SMEP/SMAP on supported
+  CPUs with audited user-copy paths.
+- Exercise IRQ acknowledgement, queue overflow and virtio-blk timeouts,
+  device errors and reset. Add allocator stress, fuzzing of host-testable
+  ELF, initramfs and filesystem parsers, and checks for VFS locking and
+  filesystem errors. Extend the existing CI and QEMU checks.
+- **Pass** when malformed inputs and failed operations return errors or
+  terminate only the offending process, and repeated process and mapping
+  tests return tracked resources to baseline.
+
+### Storage alongside Alpine and before declaring ext4 suitable for daily use
+
+- Qualify ext4 separately from the initial Alpine shell. Cover extent trees,
+  metadata checksums, 64-bit descriptors and JBD2 replay with revokes and
+  checksums. Track persistent symlinks and other inode semantics needed by
+  the selected rootfs, including hard links. Add page cache and writeback
+  with explicit flush and error propagation. Track GenericFS recovery and
+  filesystem checking in its own workstream.
+- **Pass** when supported images created by standard tools boot, survive
+  interrupted writes and remount consistently. Verify supported ext4 images
+  with e2fsck after an interrupted package upgrade. Qualify Btrfs separately
+  if a selected distribution profile requires it.
+
+### SMP alongside the first desktop
+
+- Bring up application processors after the single-CPU scheduler and
+  syscall paths have passed the reliability checks. Add per-CPU interrupt
+  and scheduler state, calibrated local timers, cross-CPU wakeups and TLB
+  shootdowns. Audit locks, thread migration and extended CPU state.
+- **Pass** in QEMU on two and four CPUs under concurrent fork, futex, signals,
+  mapping changes and I/O. Verify that tasks make progress and that freed
+  pages cannot be accessed through stale mappings on another CPU.
+
+### Physical x86_64 systems after the first QEMU desktop
+
+- Qualify a documented UEFI reference machine with AHCI or NVMe storage,
+  xHCI and USB HID, and one wired Ethernet controller. Extend device
+  coverage to USB mass storage, audio and a supported GPU. Exercise shutdown
+  and reboot first, then device hotplug and suspend/resume. Track Wi-Fi as
+  a separate qualification target.
+- **Pass** when the reference machine boots from physical storage, handles
+  keyboard and mouse, installs and upgrades a signed package over Ethernet,
+  and reboots into a working session. Record tested hardware and driver
+  coverage as additional devices are qualified.
