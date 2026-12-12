@@ -863,6 +863,8 @@ pub fn fs_error(error: VfsError) -> u64 {
     match error {
         VfsError::NotFound => ENOENT,
         VfsError::TooManyLinks => ELOOP,
+        VfsError::AlreadyExists => EEXIST,
+        VfsError::NameTooLong => ENAMETOOLONG,
         VfsError::Busy => EBUSY,
         VfsError::ReadOnly => EROFS,
         VfsError::PermissionDenied => EPERM,

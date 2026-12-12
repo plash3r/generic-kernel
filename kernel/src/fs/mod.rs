@@ -220,6 +220,18 @@ pub fn open(
     })
 }
 
+pub fn read_link(path: &str, actor: Owner) -> Result<String, VfsError> {
+    with_vfs(|vfs| vfs.read_link(path, actor).map(String::from))
+}
+
+pub fn symlink(path: &str, target: &str, actor: Owner) -> Result<(), VfsError> {
+    with_vfs(|vfs| vfs.symlink(path, target, actor))
+}
+
+pub fn link_metadata_as(path: &str, actor: Owner) -> Result<Metadata, VfsError> {
+    with_vfs(|vfs| vfs.node_metadata(vfs.nofollow(path, actor)?))
+}
+
 pub fn metadata_as(path: &str, actor: Owner) -> Result<Metadata, VfsError> {
     with_vfs(|vfs| vfs.node_metadata(vfs.open_as(path, actor, 0)?))
 }

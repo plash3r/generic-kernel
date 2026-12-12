@@ -5,6 +5,8 @@ pub(crate) fn errno(value: u64) -> u64 {
     let code: i64 = match value {
         ECHILD => 10,
         ELOOP => 40,
+        EEXIST => 17,
+        ENAMETOOLONG => 36,
         E2BIG => 7,
         EBUSY => 16,
         ENOENT => 2,
@@ -69,7 +71,11 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
         0 => result(read(fd as u32 as u64, buffer, count)),
         2 => result(open(fd, buffer)),
         257 => result(open(buffer, count)),
-        4 => result(stat(fd, buffer)),
+        4 | 6 => result(stat(fd, buffer, number == 6)),
+        89 => result(readlink(fd, buffer, count)),
+        267 => result(readlink(buffer, count, flags)),
+        88 => result(symlink(fd, buffer)),
+        266 => result(symlink(fd, count)),
         5 => result(proc::fd_metadata(fd as u32 as u64).and_then(|meta| write_stat(meta, buffer))),
         72 if buffer == 1 => result(proc::fd_cloexec(fd as u32 as u64, None)),
         72 if buffer == 2 => result(proc::fd_cloexec(fd as u32 as u64, Some(count & 1 != 0))),
@@ -156,6 +162,39 @@ fn open(address: u64, flags: u64) -> Result<u64, u64> {
 }
 
 fn with_path(address: u64, operation: impl FnOnce(&str) -> Result<u64, u64>) -> Result<u64, u64> {
+    with_string(address, |path| {
+        if !path.starts_with('/') {
+            return Err(ENOENT);
+        }
+        operation(path)
+    })
+}
+
+fn symlink(target: u64, link: u64) -> Result<u64, u64> {
+    with_string(target, |target| {
+        with_path(link, |path| {
+            crate::fs::symlink(path, target, crate::process::current_owner()?)
+                .map_err(crate::process::fs_error)?;
+            Ok(0)
+        })
+    })
+}
+
+fn readlink(path: u64, dest: u64, size: u64) -> Result<u64, u64> {
+    if size as i32 <= 0 {
+        return Err(EINVAL);
+    }
+    with_path(path, |path| {
+        let target = crate::fs::read_link(path, crate::process::current_owner()?)
+            .map_err(crate::process::fs_error)?;
+        let len = target.len().min(size as u32 as usize);
+        crate::mm::copy_to_user(dest, &target.as_bytes()[..len], kernel_core::vfs::PATH_MAX)
+            .map_err(|_| EFAULT)?;
+        Ok(len as u64)
+    })
+}
+
+fn with_string(address: u64, operation: impl FnOnce(&str) -> Result<u64, u64>) -> Result<u64, u64> {
     let mut path = [0; 1024];
     let mut used = 0;
     while used < path.len() {
@@ -165,22 +204,24 @@ fn with_path(address: u64, operation: impl FnOnce(&str) -> Result<u64, u64>) -> 
         if let Some(end) = chunk.iter().position(|&b| b == 0) {
             path[used..used + end].copy_from_slice(&chunk[..end]);
             let path = core::str::from_utf8(&path[..used + end]).map_err(|_| EINVAL)?;
-            if !path.starts_with('/') {
-                return Err(ENOENT);
-            }
             return operation(path);
         }
         path[used..used + len].copy_from_slice(&chunk);
         used += len;
     }
-    Err(EINVAL)
+    Err(ENAMETOOLONG)
 }
 
 // x86-64 stat. Generic VFS currently exposes no timestamps or allocation counts.
-fn stat(address: u64, dest: u64) -> Result<u64, u64> {
+fn stat(address: u64, dest: u64, nofollow: bool) -> Result<u64, u64> {
     with_path(address, |path| {
         let owner = crate::process::current_owner()?;
-        let meta = crate::fs::metadata_as(path, owner).map_err(crate::process::fs_error)?;
+        let meta = if nofollow {
+            crate::fs::link_metadata_as(path, owner)
+        } else {
+            crate::fs::metadata_as(path, owner)
+        }
+        .map_err(crate::process::fs_error)?;
         write_stat(meta, dest)
     })
 }

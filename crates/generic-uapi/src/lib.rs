@@ -116,3 +116,5 @@ pub const ENOMEM: u64 = (-17i64) as u64;
 pub const EPIPE: u64 = (-18i64) as u64;
 pub const EINTR: u64 = (-25i64) as u64;
 pub const ELOOP: u64 = (-26i64) as u64;
+pub const EEXIST: u64 = (-27i64) as u64;
+pub const ENAMETOOLONG: u64 = (-28i64) as u64;
