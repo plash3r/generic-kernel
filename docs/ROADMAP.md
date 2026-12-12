@@ -1,5 +1,12 @@
 # Generic OS roadmap
 
+**Next compatibility target** — run an unmodified static Linux x86_64 BusyBox
+shell under Generic in QEMU. Start alongside storage work. Full ext4, SMP
+and native x128 are independent milestones. The numbered areas below track
+subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
+
+## Kernel workstreams
+
 1. Bootstrap — working now: BIOS/UEFI to x86_64 ELF, serial diagnostics,
    GDT/TSS/IDT, framebuffer console, PS/2 input, freestanding Recontrol ABI,
    hybrid ISO boot tests and x128 reference smoke.
@@ -54,3 +61,96 @@ Graphical-shell and compositor development is maintained separately in
 display and input syscalls without exposing framebuffer MMIO to ring 3. The
 next GUI/kernel boundary work is shared-memory surfaces, IPC and blocking event
 delivery.
+
+## Acinity milestones
+
+All milestones below are planned. Acinity Linux uses Linux and Acinity
+Generic uses the independent Rust Generic kernel. Both distributions should
+share package recipes, system tools and desktop integration. Keep the native
+Generic ABI and optional Generic GUI working throughout.
+
+For each milestone, record the upstream artifact version and hash, test
+commands, QEMU configuration and logs in [validation](VALIDATION.md).
+Run native boot and userspace regression tests alongside compatibility tests.
+Track failures by binary, ABI and missing behavior.
+
+### 1. Linux ELF and BusyBox
+
+- Implement Linux x86_64 ELF loading, initial stack, auxiliary vector, syscall
+  dispatch, errno and structure conversions under `kernel/src/compat/linux`.
+  Preserve native process, memory and VFS interfaces.
+- Start with a static write/exit program. Add descriptors, pipes, process
+  creation, exec, wait, signal delivery and memory operations as exercised
+  by pinned upstream binaries.
+- **Pass** when an unmodified static Linux BusyBox runs
+  `busybox sh -c 'echo generic | busybox cat'` with BusyBox on PATH, prints
+  `generic`, exits successfully and leaves no unreaped children.
+
+### 2. Alpine Linux root filesystem
+
+- Support PT_INTERP, dynamic musl, TLS, futexes, symlinks, permissions,
+  terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,
+  TCP/IP and sockets. Configure DNS, certificates and time in userspace.
+- Import an Alpine rootfs into a test image with a separate Generic boot
+  image. Test a shell first, then Alpine init and OpenRC. Keep disk formatting
+  explicit. Installer ISO compatibility is a separate goal.
+- **Pass** when Generic boots Alpine userspace, OpenRC starts a service,
+  `apk update` verifies a signed repository and `apk add bash` installs a
+  working shell that still runs after reboot.
+
+### 3. Shared Acinity package manager
+
+Develop this userspace tool in parallel on Acinity Linux. Support signed
+indexes, dependencies, file ownership, upgrades, removal and rollback.
+Identify packages by architecture, ABI and runtime requirements. Share
+binaries only after testing on both systems. Keep package ownership separate
+from apk during Alpine testing.
+
+**Pass** when both distributions install and upgrade a package with a
+dependency, reject a tampered update, recover from an interrupted upgrade
+and remove the package without deleting another package's files.
+
+### 4. First Linux desktop
+
+- Provide Unix sockets, shared memory, event polling, virtual terminals,
+  evdev and the display interfaces required by Xorg. Package D-Bus, Mesa
+  software rendering, Xorg and XFCE in userspace.
+- **Pass** when an unprivileged user can sign in to XFCE in QEMU, type in
+  a terminal, open a file with the mouse and log out cleanly.
+
+### 5. More distributions and accelerated desktops
+
+- Test glibc and Debian minimal, then Arch. Track systemd, udev, netlink,
+  capabilities, namespaces, cgroups v2 and Linux filesystem interfaces
+  against each distribution's requirements.
+- Develop DRM/KMS, virtio-gpu, input and audio drivers. Integrate Wayland,
+  Mesa, PipeWire, KDE Plasma and GNOME in userspace.
+- **Pass separately** for each rootfs after boot, service startup and a
+  package upgrade. Qualify each desktop with a Wayland session, input,
+  audio playback and a rendering test that reports the active GPU driver.
+
+### 6. Windows applications through Wine
+
+Start ABI probes during milestone 1. Target Wine through the Linux ABI on
+Generic and test the same application set on Acinity Linux.
+
+- **Kernel** — test address reservations, MAP_FIXED_NOREPLACE, exception
+  delivery, TLS, futex_waitv, eventfd, epoll, memfd and high-resolution
+  timers. Evaluate WoW64 before committing to a 32-bit Linux ABI. Add an
+  opt-in executable format dispatcher with trusted interpreter registration,
+  recursion limits and no privilege gain. Keep Win32 policy in userspace.
+- **Distribution** — package Wine and an Acinity launcher for PE executables
+  and MSI installers. Integrate file associations, per-application prefixes,
+  menu entries and uninstall. Use separate sandbox controls for filesystem,
+  network and device access. Wine prefixes alone provide no security boundary.
+- **Pass** when a console EXE returns its expected status, an MSI installs a
+  GUI test application, the desktop launches it and removal cleans up its
+  menu entry. Verify denied file and network access in the sandbox.
+
+### 7. Vulkan and Proton
+
+Package Proton, DXVK and VKD3D-Proton after Vulkan works. Evaluate NTSync
+against measured synchronization bottlenecks. **Pass** when pinned Direct3D
+11 and 12 samples render expected frames through Vulkan and a selected game
+passes launch, input, audio and save/reload checks. Publish per-title results.
+Windows kernel drivers and anti-cheat compatibility remain outside this target.
