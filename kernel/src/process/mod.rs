@@ -946,7 +946,10 @@ pub fn read_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
             if buffer.is_empty() {
                 return Ok(0);
             }
-            buffer[0] = crate::arch::serial::read_byte().ok_or(EAGAIN)?;
+            let input = crate::arch::serial::read_byte();
+            #[cfg(feature = "text-console")]
+            let input = input.or_else(crate::drivers::gpu::terminal::read);
+            buffer[0] = input.ok_or(EAGAIN)?;
             Ok(1)
         }
         FdKind::File(file) => {
@@ -987,6 +990,8 @@ pub fn read_dir_fd(fd: u64, buffer: &mut [u8]) -> Result<usize, u64> {
 pub fn write_current_fd(fd: u64, data: &[u8]) -> Result<usize, u64> {
     match descriptor(fd)? {
         FdKind::Stdout | FdKind::Stderr => {
+            #[cfg(feature = "text-console")]
+            crate::drivers::gpu::terminal::write(data);
             crate::arch::serial::write_bytes(data);
             Ok(data.len())
         }

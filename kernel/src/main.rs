@@ -73,6 +73,11 @@ fn kernel_main(info: &'static mut BootInfo) -> ! {
     #[cfg(feature = "smoke")]
     sched::smoke_test();
 
+    #[cfg(feature = "text-console")]
+    if let Some(frame) = info.framebuffer.take() {
+        drivers::gpu::terminal::init(frame);
+    }
+    #[cfg(not(feature = "text-console"))]
     if let Some(framebuffer) = info.framebuffer.as_mut() {
         let framebuffer_info = framebuffer.info();
         drivers::gpu::display::init(framebuffer);
