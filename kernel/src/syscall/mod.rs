@@ -279,6 +279,7 @@ fn file_operation(number: u64, address: u64, size: u64, argument: u64) -> Result
                 return Ok(match metadata.kind {
                     NodeKind::File => 1,
                     NodeKind::Directory => 2,
+                    NodeKind::Symlink => 3,
                 });
             }
             let permissions = metadata.permissions;

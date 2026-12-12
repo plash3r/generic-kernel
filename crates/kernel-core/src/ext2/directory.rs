@@ -134,6 +134,7 @@ impl Ext2 {
             raw[7] = match kind {
                 NodeKind::File => 1,
                 NodeKind::Directory => 2,
+                NodeKind::Symlink => 7,
             };
         }
         raw[HEADER_BYTES..HEADER_BYTES + name.len()].copy_from_slice(name.as_bytes());

@@ -345,6 +345,9 @@ impl FileSystem for Ext2 {
         kind: NodeKind,
         permissions: Permissions,
     ) -> Result<Inode, VfsError> {
+        if kind == NodeKind::Symlink {
+            return Err(VfsError::Unsupported);
+        }
         self.edit(|fs| {
             fs.create_entry(inode_number(parent)?, name, kind, permissions)
                 .map(u64::from)
@@ -482,6 +485,7 @@ impl Node {
         let kind = match kind {
             NodeKind::File => TYPE_FILE,
             NodeKind::Directory => TYPE_DIRECTORY,
+            NodeKind::Symlink => 0o120000,
         };
         let owner = permissions.owner;
         set16(&mut self.raw, 0, kind | permissions.mode);

@@ -475,6 +475,9 @@ impl FileSystem for Fat32 {
         kind: NodeKind,
         permissions: Permissions,
     ) -> Result<Inode, VfsError> {
+        if kind == NodeKind::Symlink {
+            return Err(VfsError::Unsupported);
+        }
         if permissions.owner != Owner::default() {
             return Err(VfsError::Unsupported);
         }

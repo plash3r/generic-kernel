@@ -4,6 +4,7 @@ use generic_uapi::*;
 pub(crate) fn errno(value: u64) -> u64 {
     let code: i64 = match value {
         ECHILD => 10,
+        ELOOP => 40,
         E2BIG => 7,
         EBUSY => 16,
         ENOENT => 2,
@@ -190,6 +191,7 @@ fn write_stat(meta: kernel_core::vfs::Metadata, dest: u64) -> Result<u64, u64> {
         | match meta.kind {
             NodeKind::File => 0o100000,
             NodeKind::Directory => 0o040000,
+            NodeKind::Symlink => 0o120000,
         };
     let mut bytes = [0u8; 144];
     bytes[8..16].copy_from_slice(&meta.inode.to_le_bytes());

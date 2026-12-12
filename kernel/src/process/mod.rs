@@ -862,6 +862,7 @@ fn insert_fd(process: &mut Process, fd: FdKind) -> Result<u64, u64> {
 pub fn fs_error(error: VfsError) -> u64 {
     match error {
         VfsError::NotFound => ENOENT,
+        VfsError::TooManyLinks => ELOOP,
         VfsError::Busy => EBUSY,
         VfsError::ReadOnly => EROFS,
         VfsError::PermissionDenied => EPERM,

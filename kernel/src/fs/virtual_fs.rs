@@ -105,6 +105,7 @@ impl FileSystem for VirtualFs {
         };
         let mode = match kind {
             NodeKind::Directory => 0o755,
+            NodeKind::Symlink => 0o777,
             NodeKind::File if matches!(self, Self::Dev) && inode != 4 => 0o666,
             NodeKind::File if matches!(self, Self::Dev) => 0o644,
             NodeKind::File => 0o444,

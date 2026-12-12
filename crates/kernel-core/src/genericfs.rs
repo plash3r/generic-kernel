@@ -189,6 +189,7 @@ impl GenericFs {
         entry.kind = match kind {
             NodeKind::File => 1,
             NodeKind::Directory => 2,
+            NodeKind::Symlink => return Err(VfsError::Unsupported),
         };
         entry.permissions = permissions;
         entry.parent = parent;
@@ -361,6 +362,9 @@ impl FileSystem for GenericFs {
         kind: NodeKind,
         permissions: Permissions,
     ) -> Result<Inode, VfsError> {
+        if kind == NodeKind::Symlink {
+            return Err(VfsError::Unsupported);
+        }
         self.create_inode(parent, name, kind, permissions)
     }
 

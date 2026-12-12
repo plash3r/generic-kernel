@@ -814,6 +814,9 @@ fn list_directory(console: &mut Console<'_>, cwd: &str, args: &str) {
                     NodeKind::Directory => {
                         let _ = writeln!(console, "{}/", entry.name);
                     }
+                    NodeKind::Symlink => {
+                        let _ = writeln!(console, "{}@", entry.name);
+                    }
                     NodeKind::File => {
                         let _ = writeln!(console, "{}  {} bytes", entry.name, entry.metadata.len);
                     }
@@ -904,6 +907,7 @@ fn stat(console: &mut Console<'_>, cwd: &str, args: &str) {
             let kind = match metadata.kind {
                 NodeKind::File => "file",
                 NodeKind::Directory => "directory",
+                NodeKind::Symlink => "symlink",
             };
             let _ = writeln!(
                 console,

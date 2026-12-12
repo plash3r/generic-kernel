@@ -230,7 +230,7 @@ pub fn mkdir_as(path: &str, actor: Owner) -> Result<(), VfsError> {
 
 pub fn remove_as(path: &str, actor: Owner) -> Result<(), VfsError> {
     with_vfs(|vfs| {
-        let node = vfs.open_as(path, actor, 0)?;
+        let node = vfs.nofollow(path, actor)?;
         vfs.check_parent(path, actor)?;
         remove_open_node(vfs, path, node)
     })
@@ -381,7 +381,7 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
 
 pub fn remove(path: &str) -> Result<(), VfsError> {
     with_vfs(|vfs| {
-        let node = vfs.open_node(path)?;
+        let node = vfs.nofollow(path, Owner::default())?;
         remove_open_node(vfs, path, node)
     })
 }
