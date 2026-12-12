@@ -29,6 +29,8 @@ pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
     let mut remaining = archive
         .strip_prefix(b"GIR1")
         .ok_or(VfsError::CorruptFilesystem)?;
+    // Never redirect subsequent archive writes through an earlier link.
+    let mut links = alloc::collections::BTreeSet::new();
     let mut files = 0;
     loop {
         let kind = take(&mut remaining, 1)?[0];
@@ -47,6 +49,12 @@ pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
         if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(VfsError::CorruptFilesystem);
         }
+        if name
+            .match_indices('/')
+            .any(|(i, _)| links.contains(&name[..i]))
+        {
+            return Err(VfsError::CorruptFilesystem);
+        }
         let mut path = String::from("/");
         path.push_str(name);
 
@@ -62,6 +70,13 @@ pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
                 if vfs.write(&path, 0, data)? != data.len() {
                     return Err(VfsError::Io);
                 }
+                files += 1;
+            }
+            4 => {
+                let target = core::str::from_utf8(take(&mut remaining, data_len)?)
+                    .map_err(|_| VfsError::CorruptFilesystem)?;
+                vfs.symlink(&path, target, crate::vfs::Owner::default())?;
+                links.insert(name);
                 files += 1;
             }
             2 if data_len == 0 => match vfs.metadata(&path) {
@@ -83,4 +98,20 @@ fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], VfsError> {
         .ok_or(VfsError::CorruptFilesystem)?;
     *input = rest;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::{Owner, RamFs};
+    use alloc::boxed::Box;
+
+    #[test]
+    fn archive_links_cannot_redirect_later_records() {
+        let mut vfs = Vfs::new(Box::new(RamFs::new()));
+        let archive = b"GIR1\x04\x01\0\x01\0\0\0a/\x01\x03\0\x01\0\0\0a/xb\0";
+        assert_eq!(unpack(archive, &mut vfs), Err(VfsError::CorruptFilesystem));
+        assert_eq!(vfs.read_link("/a", Owner::default()), Ok("/"));
+        assert_eq!(vfs.metadata("/x"), Err(VfsError::NotFound));
+    }
 }

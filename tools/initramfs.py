@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Package a root directory and explicitly selected binaries as a GIR1 archive."""
 import argparse
+import os
 from pathlib import Path
 import struct
 
@@ -9,8 +10,8 @@ def records(root, directory):
     for path in sorted(directory.iterdir()):
         name = path.relative_to(root).as_posix()
         if path.is_symlink():
-            raise ValueError(f"symbolic link in initramfs: {path}")
-        if path.is_dir():
+            yield name, 4, os.readlink(path).encode("utf-8")
+        elif path.is_dir():
             yield name, 2, b""
             yield from records(root, path)
         elif path.is_file():
@@ -24,6 +25,7 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--root-partition", type=int, help="select the root disk (0) or partition number")
+    parser.add_argument("--overlay", type=Path, action="append", default=[])
     parser.add_argument("--init", type=Path)
     parser.add_argument("--gui", type=Path)
     parser.add_argument("--alpine-release", type=Path)
@@ -33,6 +35,8 @@ def main():
     args = parser.parse_args()
 
     entries = list(records(args.root, args.root))
+    for overlay in args.overlay:
+        entries.extend(records(overlay, overlay))
     for name, source in [("bin/init", args.init), ("bin/generic-gui", args.gui)]:
         if source is not None:
             entries.append((name, 1, source.read_bytes()))
