@@ -2,6 +2,7 @@
 mod blocks;
 mod directory;
 mod extents;
+mod journal;
 mod layout;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -43,6 +44,7 @@ pub struct Ext2 {
     device: Box<dyn BlockDevice>,
     layout: Layout,
     writable: bool,
+    journal: Option<journal::Journal>,
     staged: Vec<StagedSector>,
 }
 
@@ -53,12 +55,22 @@ impl Ext2 {
             .read_sector(SUPER_SECTOR, &mut sector)
             .map_err(block_error)?;
         let layout = Layout::parse(&sector, device.sector_count())?;
-        let fs = Self {
+        let mut fs = Self {
+            journal: None,
             device,
             layout,
             writable: le16(&sector, 58) == CLEAN,
             staged: Vec::new(),
         };
+        if le32(&sector, 92) & layout::HAS_JOURNAL != 0 {
+            fs.open_journal(&sector)?;
+        }
+        fs.validate()?;
+        Ok(fs)
+    }
+
+    fn validate(&self) -> Result<(), VfsError> {
+        let fs = self;
         for index in 0..fs.layout.groups {
             fs.group(index)?;
         }
@@ -69,7 +81,7 @@ impl Ext2 {
         {
             return Err(VfsError::CorruptFilesystem);
         }
-        Ok(fs)
+        Ok(())
     }
 
     fn sector(&self, number: u64) -> Result<[u8; SECTOR_SIZE], VfsError> {
@@ -157,6 +169,9 @@ impl Ext2 {
     }
 
     fn commit(&mut self) -> Result<(), VfsError> {
+        if let Some(journal) = self.journal {
+            return self.log_changes(journal);
+        }
         // Staging prevents logical errors (e.g. ENOSPC) from partially updating
         // disk metadata. A device failure during commit leaves ext2 marked
         // unclean so its standard checker can repair it before further writes.
@@ -197,6 +212,13 @@ impl Ext2 {
     }
 
     fn inode(&self, number: u32) -> Result<Node, VfsError> {
+        if number < self.layout.first_inode && number != ROOT {
+            return Err(VfsError::NotFound);
+        }
+        self.read_inode(number)
+    }
+
+    fn read_inode(&self, number: u32) -> Result<Node, VfsError> {
         let mut node = Node {
             number,
             address: self.inode_address(number, true)?,
@@ -520,7 +542,7 @@ mod tests {
 
     impl BlockDevice for Image {
         fn sector_count(&self) -> u64 {
-            SECTORS
+            self.sectors.lock().unwrap().len() as u64
         }
 
         fn read_sector(
@@ -707,6 +729,76 @@ mod tests {
             set32(root, 60, 9);
         }
         image
+    }
+
+    fn journal_image() -> Image {
+        let disk = extent_image();
+        {
+            let mut sectors = disk.sectors.lock().unwrap();
+            sectors.resize(2178, [0; SECTOR_SIZE]);
+            for (at, value) in [(4, 1089), (32, 1088), (36, 1088), (92, 4), (224, 8)] {
+                set32(&mut sectors[2], at, value);
+            }
+            sectors[6][8..136].fill(0xff);
+            let inode = &mut sectors[11][384..512];
+            set16(inode, 0, TYPE_FILE | 0o600);
+            set32(inode, 4, 1024 * 1024);
+            set16(inode, 26, 1);
+            set32(inode, 28, 2048);
+            set32(inode, 32, EXTENT_FLAG);
+            set16(inode, 40, 0xf30a);
+            set16(inode, 42, 1);
+            set16(inode, 44, 4);
+            set16(inode, 56, 1024);
+            set32(inode, 60, 65);
+            for (at, value) in [
+                (0, 0xc03b3998u32),
+                (4, 4),
+                (12, 1024),
+                (16, 1024),
+                (20, 1),
+                (24, 17),
+                (64, 1),
+            ] {
+                sectors[130][at..at + 4].copy_from_slice(&value.to_be_bytes());
+            }
+        }
+        disk
+    }
+
+    #[test]
+    fn journal_replays_interrupted_checkpoint_and_skips_unpublished_log() {
+        for (fail, committed) in [(130, false), (18, true)] {
+            let disk = journal_image();
+            let mount = || Vfs::new(Box::new(Ext2::mount(Box::new(disk.clone())).unwrap()));
+            let mut vfs = mount();
+            disk.fail_on.store(fail, Ordering::Relaxed);
+            assert!(vfs.create_dir("/dir").is_err());
+            drop(vfs);
+            disk.fail_on.store(u64::MAX, Ordering::Relaxed);
+            let mut vfs = mount();
+            assert_eq!(vfs.read_dir("/dir").is_ok(), committed);
+            if committed {
+                vfs.remove("/dir").unwrap();
+            }
+            let sectors = disk.sectors.lock().unwrap();
+            assert_eq!(le32(&sectors[2], 96), 0x42);
+            assert_eq!(le32(&sectors[2], 12), 55);
+            assert_eq!(&sectors[130][28..32], &[0; 4]);
+        }
+    }
+
+    #[test]
+    fn journal_rejects_self_overwrite_before_checkpoint() {
+        let disk = journal_image();
+        let mut vfs = Vfs::new(Box::new(Ext2::mount(Box::new(disk.clone())).unwrap()));
+        disk.fail_on.store(18, Ordering::Relaxed);
+        assert!(vfs.create_file("/file").is_err());
+        disk.fail_on.store(u64::MAX, Ordering::Relaxed);
+        disk.sectors.lock().unwrap()[132][12..16].copy_from_slice(&65u32.to_be_bytes());
+        let before = disk.sectors.lock().unwrap().clone();
+        assert!(Ext2::mount(Box::new(disk.clone())).is_err());
+        assert_eq!(*disk.sectors.lock().unwrap(), before);
     }
 
     #[test]

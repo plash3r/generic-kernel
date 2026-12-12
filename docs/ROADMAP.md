@@ -29,8 +29,10 @@
    v1 volumes. GPT/MBR partition views, an explicit formatter, opt-in persistent
    root and tmpfs/devfs/procfs/sysfs are in place. FAT32 data volumes support
    reads, writes and VFAT names. Classic ext2 data volumes support sparse files,
-   ownership and read/write operations. Ext4 and journal replay, GenericFS
-   scaling, page cache/writeback and more block transports remain
+   ownership and read/write operations. Experimental ext4 volumes support
+   inline extents and single-transaction JBD2 replay. External extent trees,
+   metadata checksums, 64-bit group descriptors, broader journal recovery,
+   GenericFS scaling, page cache/writeback and more block transports remain
    future work.
 8. User environment: shell, utilities, IPC and system services.
 9. Networking and hardware qualification: PCI, virtio-net, real devices,

@@ -3,6 +3,8 @@ use super::{le16, le32, Ext2, VfsError, MAX_BLOCK, SECTOR_SIZE, SUPER_MAGIC};
 const COMPAT_EXT_ATTR: u32 = 0x08;
 const COMPAT_RESIZE_INODE: u32 = 0x10;
 const COMPAT_DIR_INDEX: u32 = 0x20;
+pub(super) const HAS_JOURNAL: u32 = 4;
+pub(super) const RECOVER: u32 = 4;
 const EXTENTS: u32 = 0x40;
 const INCOMPAT_FILETYPE: u32 = 0x02;
 const RO_SPARSE_SUPER: u32 = 0x01;
@@ -54,9 +56,19 @@ impl Layout {
                 le32(superblock, 100),
             )
         };
-        if compat & !(COMPAT_EXT_ATTR | COMPAT_RESIZE_INODE | COMPAT_DIR_INDEX) != 0
-            || incompat & !(INCOMPAT_FILETYPE | EXTENTS) != 0
+        if compat & !(HAS_JOURNAL | COMPAT_EXT_ATTR | COMPAT_RESIZE_INODE | COMPAT_DIR_INDEX) != 0
+            || incompat & !(INCOMPAT_FILETYPE | EXTENTS | RECOVER) != 0
             || read_only & !(RO_SPARSE_SUPER | RO_LARGE_FILE) != 0
+        {
+            return Err(VfsError::Unsupported);
+        }
+        if (compat & HAS_JOURNAL != 0
+            && (incompat & EXTENTS == 0
+                || le32(superblock, 224) != 8
+                || le32(superblock, 228) != 0))
+            || (incompat & RECOVER != 0 && compat & HAS_JOURNAL == 0)
+            || (incompat & EXTENTS != 0
+                && (le32(superblock, 232) != 0 || le32(superblock, 336) != 0))
         {
             return Err(VfsError::Unsupported);
         }
@@ -253,7 +265,7 @@ impl Ext2 {
     }
 
     fn change_block(&mut self, group: &Group, block: u32, allocate: bool) -> Result<(), VfsError> {
-        if !group.has_data_block(block) {
+        if self.in_journal(block) || !group.has_data_block(block) {
             return Err(VfsError::CorruptFilesystem);
         }
         self.bitmap_change(group.block_bitmap, block - group.first, allocate)?;
@@ -298,7 +310,8 @@ impl Ext2 {
 
     pub(super) fn check_data_block(&self, block: u32) -> Result<(), VfsError> {
         let group = self.group(self.layout.block_group(block)?)?;
-        if group.has_data_block(block)
+        if !self.in_journal(block)
+            && group.has_data_block(block)
             && self.bitmap_bit(group.block_bitmap, block - group.first)?
         {
             Ok(())

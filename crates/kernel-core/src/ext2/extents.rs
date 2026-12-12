@@ -6,9 +6,9 @@ const MAGIC: u16 = 0xf30a;
 const CAPACITY: usize = 4;
 #[derive(Clone, Copy)]
 pub(super) struct Run {
-    logical: u32,
-    physical: u32,
-    len: u32,
+    pub(super) logical: u32,
+    pub(super) physical: u32,
+    pub(super) len: u32,
 }
 
 impl Node {

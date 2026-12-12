@@ -97,6 +97,8 @@ jobs:
           sha256sum build/ext4-unsupported.img > build/ext4-unsupported.sha256
           python3 scripts/run.py --smoke --storage-image build/ext4-unsupported.img --expect-storage skipped
           sha256sum -c build/ext4-unsupported.sha256
+      - name: ext4 inline extents and JBD2 replay
+        run: bash tests/ext4_smoke.sh
       - name: GPT and MBR storage smoke
         run: |
           for scheme in mbr gpt; do
