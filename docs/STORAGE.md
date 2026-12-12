@@ -62,7 +62,9 @@ mutation. Sector commits are unjournaled.
 Indexed directories can be traversed. Directory edits require linear
 directories. Inodes with external ACLs and unsupported types such as
 symlinks are outside the current backend. Volumes with unsupported feature
-bits, including ext4 extents and journals, are rejected at mount.
+bits are rejected at mount. The shared driver also supports ext4 with
+up to four initialized inline extents per inode and 32-bit block addresses.
+External extent nodes and unwritten runs are unsupported.
 
 ## virtio-blk
 

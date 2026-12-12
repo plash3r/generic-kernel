@@ -64,6 +64,9 @@ impl Ext2 {
     }
 
     pub(super) fn resolve_block(&self, node: &Node, logical: u64) -> Result<Option<u32>, VfsError> {
+        if self.layout.extents {
+            return self.extent_block(node, logical);
+        }
         let path = self.path(logical)?;
         let mut block = node.pointer(path.slot);
         let mut ancestors = [0; 3];
@@ -85,6 +88,9 @@ impl Ext2 {
     }
 
     pub(super) fn ensure_block(&mut self, node: &mut Node, logical: u64) -> Result<u32, VfsError> {
+        if self.layout.extents {
+            return self.ensure_extent(node, logical);
+        }
         let path = self.path(logical)?;
         let mut block = node.pointer(path.slot);
         if block == 0 {
@@ -112,7 +118,7 @@ impl Ext2 {
         Ok(block)
     }
 
-    fn allocate_for(&mut self, node: &mut Node) -> Result<u32, VfsError> {
+    pub(super) fn allocate_for(&mut self, node: &mut Node) -> Result<u32, VfsError> {
         let preferred = (node.number - 1) / self.layout.inodes_per_group;
         let sectors = self.layout.block_size / SECTOR_SIZE as u32;
         let count = le32(&node.raw, 28)
@@ -123,7 +129,7 @@ impl Ext2 {
         Ok(block)
     }
 
-    fn release_for(&mut self, node: &mut Node, block: u32) -> Result<(), VfsError> {
+    pub(super) fn release_for(&mut self, node: &mut Node, block: u32) -> Result<(), VfsError> {
         let sectors = self.layout.block_size / SECTOR_SIZE as u32;
         let count = le32(&node.raw, 28)
             .checked_sub(sectors)
@@ -134,6 +140,9 @@ impl Ext2 {
     }
 
     pub(super) fn free_after(&mut self, node: &mut Node, blocks: u64) -> Result<(), VfsError> {
+        if self.layout.extents {
+            return self.trim_extents(node, blocks);
+        }
         let mut base = 0u64;
         let fanout = self.fanout();
         for index in 0usize..15 {

@@ -214,6 +214,9 @@ impl Ext2 {
             raw: [0; INODE_BYTES],
         };
         node.set_permissions(kind, permissions);
+        if self.layout.extents {
+            node.init_extents();
+        }
         node.set_links(if is_dir { 2 } else { 1 });
         if is_dir {
             let block = self.ensure_block(&mut node, 0)?;

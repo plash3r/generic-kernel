@@ -1,6 +1,7 @@
 //! Classic ext2, using the native VFS and synchronous sector interface.
 mod blocks;
 mod directory;
+mod extents;
 mod layout;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -23,6 +24,7 @@ const INODE_BYTES: usize = 128;
 const TYPE_MASK: u16 = 0xf000;
 const TYPE_FILE: u16 = 0x8000;
 const TYPE_DIRECTORY: u16 = 0x4000;
+const EXTENT_FLAG: u32 = 0x80000;
 const INDEXED: u32 = 0x1000;
 const IMMUTABLE: u32 = 0x10;
 const APPEND_ONLY: u32 = 0x20;
@@ -208,10 +210,15 @@ impl Ext2 {
         const SUPPORTED_FLAGS: u32 = INDEXED | IMMUTABLE | APPEND_ONLY | 0x300c8;
         if le32(&node.raw, 104) != 0
             || le32(&node.raw, 112) != 0
-            || node.flags() & !SUPPORTED_FLAGS != 0
+            || node.flags() & !(SUPPORTED_FLAGS | EXTENT_FLAG) != 0
+            || (node.flags() & EXTENT_FLAG != 0) != self.layout.extents
+            || (self.layout.extents && le32(&node.raw, 116) != 0)
             || (node.kind()? == NodeKind::Directory && le32(&node.raw, 108) != 0)
         {
             return Err(VfsError::Unsupported);
+        }
+        if self.layout.extents {
+            self.extents(&node)?;
         }
         Ok(node)
     }
@@ -281,7 +288,11 @@ impl Ext2 {
 
 impl FileSystem for Ext2 {
     fn name(&self) -> &'static str {
-        "ext2"
+        if self.layout.extents {
+            "ext4"
+        } else {
+            "ext2"
+        }
     }
 
     fn supports_file_mapping(&self) -> bool {
@@ -682,8 +693,58 @@ mod tests {
         );
     }
 
+    fn extent_image() -> Image {
+        let image = image();
+        {
+            let mut sectors = image.sectors.lock().unwrap();
+            set32(&mut sectors[2], 96, 0x42);
+            let root = &mut sectors[10][128..256];
+            set32(root, 32, EXTENT_FLAG);
+            set16(root, 40, 0xf30a);
+            set16(root, 42, 1);
+            set16(root, 44, 4);
+            set16(root, 56, 1);
+            set32(root, 60, 9);
+        }
+        image
+    }
+
     #[test]
-    fn extents_and_out_of_bounds_metadata_are_rejected_without_writes() {
+    fn inline_extents_merge_and_roll_back_on_capacity() {
+        let disk = extent_image();
+        let mut vfs = Vfs::new(Box::new(Ext2::mount(Box::new(disk.clone())).unwrap()));
+        vfs.create_file("/file").unwrap();
+        for index in [0, 1, 2, 4, 6, 8] {
+            vfs.write("/file", 1024 * index, b"x").unwrap();
+        }
+        let before = disk.sectors.lock().unwrap().clone();
+        assert_eq!(vfs.write("/file", 10240, b"y"), Err(VfsError::NoSpace));
+        assert_eq!(*disk.sectors.lock().unwrap(), before);
+        vfs.truncate("/file", 1025).unwrap();
+        vfs.remove("/file").unwrap();
+        assert_eq!(le32(&disk.sectors.lock().unwrap()[2], 12), 55);
+    }
+
+    #[test]
+    fn invalid_extent_headers_are_rejected() {
+        for (offset, value) in [
+            (40, 0),
+            (42, 5),
+            (44, 0),
+            (46, 1),
+            (56, 0),
+            (56, 32769),
+            (58, 1),
+            (60, 65),
+        ] {
+            let disk = extent_image();
+            set16(&mut disk.sectors.lock().unwrap()[10], 128 + offset, value);
+            assert!(Ext2::mount(Box::new(disk)).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_extent_format_and_out_of_bounds_metadata_are_rejected_without_writes() {
         let image = image();
         set32(&mut image.sectors.lock().unwrap()[2], 96, 0x42);
         let before = image.sectors.lock().unwrap().clone();

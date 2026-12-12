@@ -3,6 +3,7 @@ use super::{le16, le32, Ext2, VfsError, MAX_BLOCK, SECTOR_SIZE, SUPER_MAGIC};
 const COMPAT_EXT_ATTR: u32 = 0x08;
 const COMPAT_RESIZE_INODE: u32 = 0x10;
 const COMPAT_DIR_INDEX: u32 = 0x20;
+const EXTENTS: u32 = 0x40;
 const INCOMPAT_FILETYPE: u32 = 0x02;
 const RO_SPARSE_SUPER: u32 = 0x01;
 const RO_LARGE_FILE: u32 = 0x02;
@@ -19,6 +20,7 @@ pub(super) struct Layout {
     pub inode_size: u16,
     pub first_inode: u32,
     pub groups: u32,
+    pub extents: bool,
     pub filetype: bool,
     pub large_file: bool,
     reserved_gdt: u32,
@@ -53,7 +55,7 @@ impl Layout {
             )
         };
         if compat & !(COMPAT_EXT_ATTR | COMPAT_RESIZE_INODE | COMPAT_DIR_INDEX) != 0
-            || incompat & !INCOMPAT_FILETYPE != 0
+            || incompat & !(INCOMPAT_FILETYPE | EXTENTS) != 0
             || read_only & !(RO_SPARSE_SUPER | RO_LARGE_FILE) != 0
         {
             return Err(VfsError::Unsupported);
@@ -87,6 +89,7 @@ impl Layout {
             inode_size,
             first_inode,
             groups,
+            extents: incompat & EXTENTS != 0,
             filetype: incompat & INCOMPAT_FILETYPE != 0,
             large_file: read_only & RO_LARGE_FILE != 0,
             reserved_gdt: if compat & COMPAT_RESIZE_INODE != 0 {
