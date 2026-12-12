@@ -57,6 +57,7 @@ struct Process {
     address_space: Option<crate::mm::UserAddressSpace>,
     stack_top: u64,
     fds: Vec<Option<FdKind>>,
+    close_on_exec: [bool; 256],
     credentials: Credentials,
     exit: Option<Exit>,
     signals: SignalState,
@@ -221,6 +222,11 @@ fn run_process(tid: u64) {
                     .pending_image
                     .take()
                     .expect("exec requires a loaded image");
+                for (fd, close) in process.fds.iter_mut().zip(&mut process.close_on_exec) {
+                    if core::mem::take(close) {
+                        *fd = None;
+                    }
+                }
                 process.signals.exec();
                 process.threads.retain(|thread| thread.tid == tid);
                 let thread = process.thread_mut(tid).expect("exec thread disappeared");
@@ -371,6 +377,7 @@ pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
             address_space: Some(space),
             stack_top: parent.stack_top,
             fds,
+            close_on_exec: parent.close_on_exec,
             credentials: parent.credentials,
             exit: None,
             signals,
@@ -675,7 +682,15 @@ fn create_process(parent: u64, path: &str, stack_pages: u64, linux: bool) -> Res
     let mut processes = PROCESSES.lock();
     processes.try_reserve(1).map_err(|_| ENOMEM)?;
     let fds = match processes.iter().find(|process| process.pid == parent) {
-        Some(parent) => inherit_fds(&parent.fds).map_err(|_| ENOMEM)?,
+        Some(parent) => {
+            let mut inherited = inherit_fds(&parent.fds).map_err(|_| ENOMEM)?;
+            for (fd, close) in inherited.iter_mut().zip(&parent.close_on_exec) {
+                if *close {
+                    *fd = None;
+                }
+            }
+            inherited
+        }
         None => vec![
             Some(FdKind::Stdin),
             Some(FdKind::Stdout),
@@ -696,6 +711,7 @@ fn create_process(parent: u64, path: &str, stack_pages: u64, linux: bool) -> Res
         address_space: Some(program.address_space),
         stack_top: program.stack_top,
         fds,
+        close_on_exec: [false; 256],
         credentials,
         exit: None,
         signals: SignalState::default(),
@@ -890,6 +906,26 @@ pub fn open_fd(path: &str, flags: u64) -> Result<u64, u64> {
     with_current(|process| insert_fd(process, file))
 }
 
+pub fn fd_metadata(fd: u64) -> Result<kernel_core::vfs::Metadata, u64> {
+    let FdKind::File(file) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    crate::fs::node_metadata(file.node).map_err(fs_error)
+}
+
+pub fn fd_cloexec(fd: u64, set: Option<bool>) -> Result<u64, u64> {
+    with_current(|process| {
+        let i = fd as usize;
+        process.fds.get(i).and_then(Option::as_ref).ok_or(EBADF)?;
+        if let Some(close) = set {
+            process.close_on_exec[i] = close;
+            Ok(0)
+        } else {
+            Ok(process.close_on_exec[i] as u64)
+        }
+    })
+}
+
 pub fn close_fd(fd: u64) -> Result<u64, u64> {
     with_current(|process| {
         process
@@ -897,6 +933,7 @@ pub fn close_fd(fd: u64) -> Result<u64, u64> {
             .get_mut(fd as usize)
             .and_then(Option::take)
             .ok_or(EBADF)?;
+        process.close_on_exec[fd as usize] = false;
         Ok(0)
     })
 }
@@ -918,6 +955,9 @@ pub fn dup_to(source: u64, target: u64) -> Result<u64, u64> {
                 .try_reserve(len - process.fds.len())
                 .map_err(|_| ENOMEM)?;
             process.fds.resize(len, None);
+        }
+        if source != target {
+            process.close_on_exec[target as usize] = false;
         }
         process.fds[target as usize] = Some(fd);
         Ok(target)

@@ -281,6 +281,10 @@ pub fn write_node(
     })
 }
 
+pub fn node_metadata(node: OpenNode) -> Result<Metadata, VfsError> {
+    with_vfs(|vfs| vfs.node_metadata(node))
+}
+
 pub fn file_mapping_length(node: OpenNode) -> Result<u64, VfsError> {
     with_vfs(|vfs| vfs.file_mapping_length(node))
 }

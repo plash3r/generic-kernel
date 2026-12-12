@@ -69,6 +69,9 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
         2 => result(open(fd, buffer)),
         257 => result(open(buffer, count)),
         4 => result(stat(fd, buffer)),
+        5 => result(proc::fd_metadata(fd as u32 as u64).and_then(|meta| write_stat(meta, buffer))),
+        72 if buffer == 1 => result(proc::fd_cloexec(fd as u32 as u64, None)),
+        72 if buffer == 2 => result(proc::fd_cloexec(fd as u32 as u64, Some(count & 1 != 0))),
         14 => result(signal_mask(fd, buffer, count, flags)),
         3 => result(proc::close_fd(fd as u32 as u64)),
         9 if flags == 0x22 && offset == 0 => result(proc::with_vm(|vm| vm.mmap(0, buffer, count))),
@@ -122,7 +125,7 @@ fn read(fd: u64, address: u64, count: u64) -> Result<u64, u64> {
 
 fn open(address: u64, flags: u64) -> Result<u64, u64> {
     // Absolute paths ignore dirfd. Support O_LARGEFILE on x86-64.
-    if flags & !(3 | 0x8000) != 0 {
+    if flags & !(3 | 0x8000 | 0x80000) != 0 {
         return Err(EINVAL);
     }
     let mode = match flags & 3 {
@@ -131,7 +134,13 @@ fn open(address: u64, flags: u64) -> Result<u64, u64> {
         2 => OPEN_READ | OPEN_WRITE,
         _ => return Err(EINVAL),
     };
-    with_path(address, |path| crate::process::open_fd(path, mode))
+    with_path(address, |path| {
+        let fd = crate::process::open_fd(path, mode)?;
+        if flags & 0x80000 != 0 {
+            crate::process::fd_cloexec(fd, Some(true))?;
+        }
+        Ok(fd)
+    })
 }
 
 fn with_path(address: u64, operation: impl FnOnce(&str) -> Result<u64, u64>) -> Result<u64, u64> {
@@ -157,26 +166,30 @@ fn with_path(address: u64, operation: impl FnOnce(&str) -> Result<u64, u64>) -> 
 
 // x86-64 stat. Generic VFS currently exposes no timestamps or allocation counts.
 fn stat(address: u64, dest: u64) -> Result<u64, u64> {
-    use kernel_core::vfs::NodeKind;
     with_path(address, |path| {
         let owner = crate::process::current_owner()?;
         let meta = crate::fs::metadata_as(path, owner).map_err(crate::process::fs_error)?;
-        let mode = u32::from(meta.permissions.mode)
-            | match meta.kind {
-                NodeKind::File => 0o100000,
-                NodeKind::Directory => 0o040000,
-            };
-        let mut bytes = [0u8; 144];
-        bytes[8..16].copy_from_slice(&meta.inode.to_le_bytes());
-        bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
-        bytes[24..28].copy_from_slice(&mode.to_le_bytes());
-        bytes[28..32].copy_from_slice(&meta.permissions.owner.uid.to_le_bytes());
-        bytes[32..36].copy_from_slice(&meta.permissions.owner.gid.to_le_bytes());
-        bytes[48..56].copy_from_slice(&meta.len.to_le_bytes());
-        bytes[56..64].copy_from_slice(&4096u64.to_le_bytes());
-        crate::mm::copy_to_user(dest, &bytes, bytes.len()).map_err(|_| EFAULT)?;
-        Ok(0)
+        write_stat(meta, dest)
     })
+}
+
+fn write_stat(meta: kernel_core::vfs::Metadata, dest: u64) -> Result<u64, u64> {
+    use kernel_core::vfs::NodeKind;
+    let mode = u32::from(meta.permissions.mode)
+        | match meta.kind {
+            NodeKind::File => 0o100000,
+            NodeKind::Directory => 0o040000,
+        };
+    let mut bytes = [0u8; 144];
+    bytes[8..16].copy_from_slice(&meta.inode.to_le_bytes());
+    bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
+    bytes[24..28].copy_from_slice(&mode.to_le_bytes());
+    bytes[28..32].copy_from_slice(&meta.permissions.owner.uid.to_le_bytes());
+    bytes[32..36].copy_from_slice(&meta.permissions.owner.gid.to_le_bytes());
+    bytes[48..56].copy_from_slice(&meta.len.to_le_bytes());
+    bytes[56..64].copy_from_slice(&4096u64.to_le_bytes());
+    crate::mm::copy_to_user(dest, &bytes, bytes.len()).map_err(|_| EFAULT)?;
+    Ok(0)
 }
 
 fn signal_mask(how: u64, set: u64, old: u64, size: u64) -> Result<u64, u64> {
