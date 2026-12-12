@@ -20,6 +20,14 @@ if [[ "$mode" == smoke ]]; then
   "${CLANG:-clang}" -target x86_64-linux-gnu -c tests/userspace/linux.S -o "$out/linux.o"
   "${LLD:-ld.lld}" -m elf_x86_64 -static -o "$out/linux-probe" "$out/linux.o"
   binaries+=(--binary linux-probe "$out/linux-probe")
+  if [[ -n "${GENERIC_MUSL_ELF:-}" ]]; then
+    "${CLANG:-clang}" -target x86_64-linux-musl -c tests/userspace/musl.S -o "$out/musl-crt.o"
+    "${CLANG:-clang}" -target x86_64-linux-musl -fPIE -ffreestanding -fno-stack-protector \
+      -c tests/userspace/musl.c -o "$out/musl.o"
+    "${LLD:-ld.lld}" -pie --dynamic-linker /lib/ld-musl-x86_64.so.1 \
+      -o "$out/musl-probe" "$out/musl-crt.o" "$out/musl.o" "$GENERIC_MUSL_ELF"
+    binaries+=(--binary musl-probe "$out/musl-probe" --musl-interpreter "$GENERIC_MUSL_ELF")
+  fi
   if [[ -n "${GENERIC_BUSYBOX_ELF:-}" ]]; then
     binaries+=(--binary busybox "$GENERIC_BUSYBOX_ELF")
   fi

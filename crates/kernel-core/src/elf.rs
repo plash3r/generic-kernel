@@ -33,11 +33,21 @@ pub struct LoadSegment<'a> {
 #[derive(Debug)]
 pub struct ElfImage<'a> {
     entry: u64,
+    position_independent: bool,
+    interpreter: Option<&'a str>,
     segments: Vec<LoadSegment<'a>>,
 }
 
 impl<'a> ElfImage<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, ElfError> {
+        Self::parse_with_mode(data, false)
+    }
+
+    pub fn parse_linux(data: &'a [u8]) -> Result<Self, ElfError> {
+        Self::parse_with_mode(data, true)
+    }
+
+    fn parse_with_mode(data: &'a [u8], linux: bool) -> Result<Self, ElfError> {
         if data.len() < ELF_HEADER_SIZE {
             return Err(ElfError::TooSmall);
         }
@@ -53,7 +63,8 @@ impl<'a> ElfImage<'a> {
         if data[6] != 1 {
             return Err(ElfError::UnsupportedVersion);
         }
-        if read_u16(data, 16)? != 2 {
+        let kind = read_u16(data, 16)?;
+        if kind != 2 && !(linux && kind == 3) {
             return Err(ElfError::UnsupportedType);
         }
         if read_u16(data, 18)? != 62 {
@@ -81,9 +92,28 @@ impl<'a> ElfImage<'a> {
         }
 
         let mut segments = Vec::new();
+        let mut interpreter = None;
         for index in 0..phnum {
             let base = phoff + index * phentsize;
-            if read_u32(data, base)? != PT_LOAD {
+            let header = read_u32(data, base)?;
+            if linux && header == 3 {
+                let offset = usize::try_from(read_u64(data, base + 8)?)
+                    .map_err(|_| ElfError::InvalidSegment)?;
+                let len = usize::try_from(read_u64(data, base + 32)?)
+                    .map_err(|_| ElfError::InvalidSegment)?;
+                if interpreter.is_some() || !(2..=1024).contains(&len) {
+                    return Err(ElfError::InvalidSegment);
+                }
+                let end = offset.checked_add(len).ok_or(ElfError::TruncatedSegment)?;
+                let bytes = data.get(offset..end).ok_or(ElfError::TruncatedSegment)?;
+                let path = core::str::from_utf8(&bytes[..len - 1])
+                    .map_err(|_| ElfError::InvalidSegment)?;
+                if !path.starts_with('/') || bytes[len - 1] != 0 || path.contains('\0') {
+                    return Err(ElfError::InvalidSegment);
+                }
+                interpreter = Some(path);
+            }
+            if header != PT_LOAD {
                 continue;
             }
 
@@ -110,6 +140,9 @@ impl<'a> ElfImage<'a> {
                 return Err(ElfError::TruncatedSegment);
             }
 
+            segments
+                .try_reserve(1)
+                .map_err(|_| ElfError::InvalidSegment)?;
             segments.push(LoadSegment {
                 virtual_address,
                 memory_size,
@@ -125,7 +158,19 @@ impl<'a> ElfImage<'a> {
             return Err(ElfError::InvalidSegment);
         }
 
-        Ok(Self { entry, segments })
+        Ok(Self {
+            entry,
+            segments,
+            position_independent: kind == 3,
+            interpreter,
+        })
+    }
+
+    pub fn interpreter(&self) -> Option<&'a str> {
+        self.interpreter
+    }
+    pub fn position_independent(&self) -> bool {
+        self.position_independent
     }
 
     pub fn entry(&self) -> u64 {
@@ -205,6 +250,38 @@ mod tests {
         assert!(segment.readable);
         assert!(!segment.writable);
         assert!(segment.executable);
+    }
+
+    #[test]
+    fn linux_validates_interpreter_metadata_and_keeps_native_exec_only() {
+        let mut elf = fixture();
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let header = ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE;
+        elf[header..header + 4].copy_from_slice(&3u32.to_le_bytes());
+        let offset = elf.len();
+        let path = b"/lib/ld.so\0";
+        elf[header + 8..header + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+        elf[header + 32..header + 40].copy_from_slice(&(path.len() as u64).to_le_bytes());
+        elf.extend_from_slice(path);
+        assert_eq!(
+            ElfImage::parse(&elf).unwrap_err(),
+            ElfError::UnsupportedType
+        );
+        let image = ElfImage::parse_linux(&elf).unwrap();
+        assert_eq!(image.interpreter(), Some("/lib/ld.so"));
+        assert!(image.position_independent());
+        elf[offset] = b'.';
+        assert_eq!(
+            ElfImage::parse_linux(&elf).unwrap_err(),
+            ElfError::InvalidSegment
+        );
+        elf[offset] = b'/';
+        elf.pop();
+        assert_eq!(
+            ElfImage::parse_linux(&elf).unwrap_err(),
+            ElfError::TruncatedSegment
+        );
     }
 
     #[test]

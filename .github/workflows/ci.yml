@@ -44,6 +44,8 @@ jobs:
           GENERIC_GUI_ELF="$GUI_ELF" bash scripts/build.sh normal
           python3 scripts/run.py --gui-smoke
           python3 scripts/run.py --shell-smoke --expect-gui-fallback
+      - name: Alpine dynamic musl on Generic
+        run: bash tests/musl_smoke.sh
       - name: Alpine static BusyBox on Generic
         run: bash tests/busybox_smoke.sh
       - name: UEFI disk boot smoke test
@@ -152,6 +154,7 @@ jobs:
             build/shell-smoke.log
             build/smoke.log
             build/busybox.log
+            build/musl.log
             build/smoke-storage.log
             build/generic-storage-fixture.img
             build/normal-storage.log

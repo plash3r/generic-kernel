@@ -135,13 +135,19 @@ state remain future work.
 
 Pass `SPAWN_LINUX_X86_64` as the third argument of native `SYS_SPAWN`
 to request a Linux startup stack. Zero selects the existing Generic stack.
-Static x86-64 ET_EXEC images must map their program headers in a readable
-load segment. The loader rejects PT_INTERP and PT_DYNAMIC on this path.
+Linux ET_EXEC and dynamically linked ET_DYN images must map their
+program headers in a readable load segment. The kernel opens an absolute
+PT_INTERP path with the caller's execute permissions and loads its ET_DYN
+interpreter. The stack supplies AT_PHDR and AT_ENTRY for the application
+and AT_BASE for the interpreter. The interpreter applies relocations in
+userspace. PIE and interpreter bases are fixed, so ASLR remains open.
+Nested interpreters, static PIE and general shared-object mappings remain
+open. The musl test depends only on the libc already mapped as interpreter.
 For Linux launches the length-delimited UTF-8 input contains an absolute
 executable path followed by optional NUL-separated arguments (1024 bytes
 total). The path becomes argv[0]. A trailing separator adds an empty argument.
 The first stack page must fit all strings, pointers, PATH=/bin and the partial
-auxiliary vector. AT_RANDOM and dynamic linking remain open. The ELF file
+auxiliary vector. AT_RANDOM remains open. The ELF file
 limit is 2 MiB. The kernel heap is 8 MiB to hold the ramfs image, executable
 copy and kernel allocations during loading.
 
@@ -156,10 +162,11 @@ space and privilege stack are single-CPU only.
 | open, openat | Existing absolute UTF-8 paths, access mode and O_LARGEFILE |
 | pipe, pipe2, dup, dup2 | Blocking anonymous pipes, zero pipe2 flags, up to 256 descriptor slots |
 | fork | Copy-on-write address space, inherited descriptors and calling thread context |
-| execve | Absolute UTF-8 executable paths, static ET_EXEC, single-threaded callers, up to 64 argv and 64 envp entries sharing one startup page |
+| execve | Absolute UTF-8 executable paths, ET_EXEC or dynamic PIE, single-threaded callers, up to 64 argv and 64 envp entries sharing one startup page |
 | wait4 | Positive PID or -1, blocking or WNOHANG, null rusage, exit and signal status |
 | stat | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
 | brk, mmap, munmap | Generic heap and private anonymous mappings, no MAP_FIXED |
+| mprotect | VMA permissions and read-only sealing of eagerly mapped data pages for RELRO |
 | arch_prctl | ARCH_SET_FS and ARCH_GET_FS |
 | getpid, gettid, exit, exit_group | Native process and thread lifecycle |
 | getuid, geteuid, getgid, getegid, setuid, setgid | Single native UID/GID pair, no saved IDs |

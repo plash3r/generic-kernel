@@ -51,9 +51,9 @@ pub fn unpack(archive: &[u8], vfs: &mut Vfs) -> Result<usize, VfsError> {
         path.push_str(name);
 
         match kind {
-            1 => {
+            1 | 3 => {
                 let data = take(&mut remaining, data_len)?;
-                let mode = if name.starts_with("bin/") {
+                let mode = if kind == 3 || name.starts_with("bin/") {
                     0o755
                 } else {
                     0o644

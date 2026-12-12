@@ -555,9 +555,34 @@ fn load_program(
     stack_pages: u64,
     linux: Option<Startup>,
 ) -> Result<(u64, crate::mm::UserAddressSpace, u64), &'static str> {
-    let image = ElfImage::parse(bytes).map_err(|_| "invalid userspace ELF")?;
+    const PIE_BASE: u64 = 0x0040_0000;
+    const INTERPRETER_BASE: u64 = 0x7000_0000;
+    let image = if linux.is_some() {
+        ElfImage::parse_linux(bytes)
+    } else {
+        ElfImage::parse(bytes)
+    }
+    .map_err(|_| "invalid userspace ELF")?;
+    let image_base = if image.position_independent() {
+        PIE_BASE
+    } else {
+        0
+    };
     let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
-    load_image(&image, &mut address_space)?;
+    let mut entry = load_image(&image, image_base, &mut address_space)?;
+    let mut interpreter_base = 0;
+    if let (Some(startup), Some(path)) = (linux, image.interpreter()) {
+        let bytes = crate::fs::read_executable(path, startup.owner)
+            .map_err(|_| "cannot read ELF interpreter")?;
+        let interpreter = ElfImage::parse_linux(&bytes).map_err(|_| "invalid ELF interpreter")?;
+        if !interpreter.position_independent() || interpreter.interpreter().is_some() {
+            return Err("unsupported ELF interpreter");
+        }
+        interpreter_base = INTERPRETER_BASE;
+        entry = load_image(&interpreter, interpreter_base, &mut address_space)?;
+    } else if image.position_independent() {
+        return Err("Linux PIE requires an interpreter");
+    }
     let mut stack_top = USER_STACK_TOP;
     for page in 1..=stack_pages {
         if let (1, Some(startup)) = (page, linux) {
@@ -566,6 +591,8 @@ fn load_program(
                 &image,
                 bytes,
                 startup,
+                image_base,
+                interpreter_base,
                 USER_STACK_TOP,
                 &mut initial,
             )?;
@@ -574,7 +601,7 @@ fn load_program(
         }
         address_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
     }
-    Ok((image.entry(), address_space, stack_top))
+    Ok((entry, address_space, stack_top))
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {
@@ -1205,8 +1232,9 @@ pub fn require_root() -> Result<(), u64> {
 
 fn load_image(
     image: &ElfImage<'_>,
+    bias: u64,
     address_space: &mut crate::mm::UserAddressSpace,
-) -> Result<(), &'static str> {
+) -> Result<u64, &'static str> {
     if !image.segments().iter().any(|segment| {
         segment.executable
             && image.entry() >= segment.virtual_address
@@ -1223,41 +1251,46 @@ fn load_image(
         if segment.memory_size == 0 {
             continue;
         }
-        if segment.virtual_address >= USER_LIMIT {
+        if segment.alignment > 1 && bias % segment.alignment != 0 {
+            return Err("ELF bias alignment");
+        }
+        let address = segment
+            .virtual_address
+            .checked_add(bias)
+            .ok_or("ELF address overflow")?;
+        if address < PAGE_SIZE || address >= USER_LIMIT {
             return Err("ELF segment starts outside userspace");
         }
-        let segment_end = segment
-            .virtual_address
+        let segment_end = address
             .checked_add(segment.memory_size)
             .ok_or("ELF segment address overflow")?;
         if segment_end > USER_LIMIT {
             return Err("ELF segment ends outside userspace");
         }
 
-        if segment.virtual_address < vm::MAP_END && segment_end > vm::HEAP_BASE {
+        if address < vm::MAP_END && segment_end > vm::HEAP_BASE {
             return Err("ELF overlaps reserved dynamic memory");
         }
 
-        let page_start = segment.virtual_address & !(PAGE_SIZE - 1);
+        let page_start = address & !(PAGE_SIZE - 1);
         let page_end = align_up(segment_end, PAGE_SIZE).ok_or("ELF page range overflow")?;
         mapped += page_end - page_start;
         if mapped > 64 * 1024 * 1024 {
             return Err("ELF mapped size exceeds process limit");
         }
-        let file_end = segment
-            .virtual_address
+        let file_end = address
             .checked_add(segment.file_data.len() as u64)
             .ok_or("ELF file segment overflow")?;
 
         let mut page_address = page_start;
         while page_address < page_end {
             let mut initial = [0u8; PAGE_SIZE as usize];
-            let copy_start = page_address.max(segment.virtual_address);
+            let copy_start = page_address.max(address);
             let copy_end = (page_address + PAGE_SIZE).min(file_end);
 
             if copy_start < copy_end {
-                let source_start = (copy_start - segment.virtual_address) as usize;
-                let source_end = (copy_end - segment.virtual_address) as usize;
+                let source_start = (copy_start - address) as usize;
+                let source_end = (copy_end - address) as usize;
                 let destination = (copy_start - page_address) as usize;
                 initial[destination..destination + (source_end - source_start)]
                     .copy_from_slice(&segment.file_data[source_start..source_end]);
@@ -1268,7 +1301,7 @@ fn load_image(
         }
     }
 
-    Ok(())
+    image.entry().checked_add(bias).ok_or("ELF entry overflow")
 }
 
 fn align_up(value: u64, alignment: u64) -> Option<u64> {

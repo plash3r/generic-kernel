@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--root-partition", type=int, help="select the root disk (0) or partition number")
     parser.add_argument("--init", type=Path)
     parser.add_argument("--gui", type=Path)
+    parser.add_argument("--musl-interpreter", type=Path)
     parser.add_argument("--binary", nargs=2, action="append", default=[], metavar=("NAME", "ELF"))
     args = parser.parse_args()
 
@@ -33,6 +34,11 @@ def main():
     for name, source in [("bin/init", args.init), ("bin/generic-gui", args.gui)]:
         if source is not None:
             entries.append((name, 1, source.read_bytes()))
+
+    if args.musl_interpreter is not None:
+        if not any(name == "lib" for name, _, _ in entries):
+            entries.append(("lib", 2, b""))
+        entries.append(("lib/ld-musl-x86_64.so.1", 3, args.musl_interpreter.read_bytes()))
 
     for name, source in args.binary:
         if not name or Path(name).name != name or name in (".", ".."):

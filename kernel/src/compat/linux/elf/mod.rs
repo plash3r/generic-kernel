@@ -1,4 +1,4 @@
-//! Initial x86-64 process stack for static ET_EXEC images.
+//! Initial x86-64 process stack for Linux ELF images.
 use kernel_core::{elf::ElfImage, vfs::Owner};
 
 #[derive(Clone, Copy)]
@@ -14,6 +14,8 @@ pub fn stack(
     image: &ElfImage<'_>,
     bytes: &[u8],
     startup: Startup,
+    image_base: u64,
+    interpreter_base: u64,
     top: u64,
     page: &mut [u8; 4096],
 ) -> Result<u64, &'static str> {
@@ -21,11 +23,6 @@ pub fn stack(
     let offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
     let count = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
     let end = offset + 56 * count;
-    for header in bytes[offset..end].chunks_exact(56) {
-        if matches!(u32::from_le_bytes(header[..4].try_into().unwrap()), 2 | 3) {
-            return Err("dynamic Linux ELF unsupported");
-        }
-    }
     let phdr = image
         .segments()
         .iter()
@@ -56,7 +53,8 @@ pub fn stack(
     let envc = env.iter().filter(|&&b| b == 0).count();
     let words = [
         3,
-        phdr,
+        phdr.checked_add(image_base)
+            .ok_or("program header address overflow")?,
         4,
         56,
         5,
@@ -64,9 +62,12 @@ pub fn stack(
         6,
         4096,
         7,
-        0,
+        interpreter_base,
         9,
-        image.entry(),
+        image
+            .entry()
+            .checked_add(image_base)
+            .ok_or("entry overflow")?,
         11,
         owner.uid as u64,
         12,

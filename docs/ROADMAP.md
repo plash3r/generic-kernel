@@ -1,10 +1,9 @@
 # Generic OS roadmap
 
-**Next compatibility target** — load a dynamically linked Linux x86_64
-program with its musl interpreter from a test root filesystem. Alpine is
-the first integration target. Keep ELF, syscall and VFS behavior independent
-of distribution packaging. Full ext4, SMP
-and native x128 are independent milestones. The numbered areas below track
+**Next compatibility target** — load an unmodified dynamically linked
+Alpine program from an imported root filesystem. A musl-linked Linux
+x86_64 test program already runs through PT_INTERP. Alpine is the first
+integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
 subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
 
 ## Kernel workstreams
@@ -89,7 +88,10 @@ Track failures by binary, ABI and missing behavior.
 
 ### 2. Alpine Linux root filesystem
 
-- Support PT_INTERP, dynamic musl, TLS, futexes, symlinks, permissions,
+- PT_INTERP, musl startup, TLS and read-only RELRO work for the dynamic
+  test program. Reproduce with `bash tests/musl_smoke.sh`.
+- Extend file-backed mappings for shared objects, then cover futexes,
+  symlinks, permissions,
   terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,
   TCP/IP and sockets. Configure DNS, certificates and time in userspace.
 - Import an Alpine rootfs into a test image with a separate Generic boot

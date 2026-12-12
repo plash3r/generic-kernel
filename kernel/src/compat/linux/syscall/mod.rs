@@ -71,6 +71,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
         3 => result(proc::close_fd(fd as u32 as u64)),
         9 if flags == 0x22 && offset == 0 => result(proc::with_vm(|vm| vm.mmap(0, buffer, count))),
         9 => errno(EINVAL),
+        10 => result(proc::with_vm(|vm| vm.linux_mprotect(fd, buffer, count))),
         11 => result(proc::with_vm(|vm| vm.munmap(fd, buffer))),
         12 => result(proc::with_vm(|vm| vm.brk(fd).or_else(|_| vm.brk(0)))),
         102 | 107 => result(proc::get_id(false)),

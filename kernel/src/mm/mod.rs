@@ -467,6 +467,52 @@ impl UserAddressSpace {
         Ok(0)
     }
 
+    pub fn linux_mprotect(&mut self, address: u64, length: u64, bits: u64) -> Result<u64, VmError> {
+        let end = address
+            .checked_add(length)
+            .and_then(|end| end.checked_add(PAGE_SIZE - 1))
+            .map(|end| end & !(PAGE_SIZE - 1))
+            .ok_or(VmError::Invalid)?;
+        if address % PAGE_SIZE != 0 || end > (1 << 39) {
+            return Err(VmError::Invalid);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        if address < kernel_core::vm::MAP_END && end > kernel_core::vm::HEAP_BASE {
+            return self.mprotect(address, length, bits);
+        }
+        // The dynamic linker seals relocated data in eagerly mapped ELF pages.
+        // Changes to other permissions on eagerly mapped pages need VMA tracking.
+        if bits != 1 {
+            return Err(VmError::Invalid);
+        }
+        let range = address..end;
+        let affected = self
+            .pages
+            .iter()
+            .filter(|page| range.contains(&page.address));
+        if affected.clone().count() as u64 != (end - address) / PAGE_SIZE
+            || affected.clone().any(|page| {
+                page.protection.allows(Access::Execute) || !page.protection.allows(Access::Read)
+            })
+        {
+            return Err(VmError::Unmapped);
+        }
+        let offset = physical_memory_offset().expect("PMM is initialized");
+        let root = self.handle();
+        for page in self
+            .pages
+            .iter_mut()
+            .filter(|page| range.contains(&page.address))
+        {
+            page.protection = page.protection.without_write();
+            page.copy_on_write = false;
+            page.apply_protection(offset, root);
+        }
+        Ok(0)
+    }
+
     pub fn brk(&mut self, address: u64) -> Result<u64, VmError> {
         let (address, released) = self.vm.set_break(address)?;
         self.release_pages(released);

@@ -35,6 +35,12 @@ extern "C" fn generic_main() -> ! {
     assert!(!is_error(child));
     assert_eq!(wait_status(child), 42);
     print(b"GENERIC UAPI: Linux child reaped\n");
+    let musl = path_call(SYS_SPAWN, b"/bin/musl-probe", SPAWN_LINUX_X86_64);
+    if musl != ENOENT {
+        assert!(!is_error(musl));
+        assert_eq!(wait_status(musl), 43);
+        print(b"GENERIC UAPI: musl child reaped\n");
+    }
     let path = b"/tmp/uapi-probe";
     let fd = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_READ | OPEN_WRITE);
     assert!(!is_error(fd));
