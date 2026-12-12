@@ -174,6 +174,26 @@ impl<B: Clone + PartialEq> Map<B> {
         Ok(start)
     }
 
+    /// Prepare the replacement off to the side. Allocation failure must leave
+    /// both the old map and the caller's resident page table entries intact.
+    pub fn replace(
+        &mut self,
+        start: u64,
+        length: u64,
+        protection: Protection,
+        backing: Option<B>,
+    ) -> Result<Range<u64>, VmError> {
+        let range = mapping_range(start, length)?;
+        let mut next = self.try_clone()?;
+        next.unmap(start, length)?;
+        let placed = next.map_backed(start, length, protection, |_| backing)?;
+        if placed != start {
+            return Err(VmError::NoSpace);
+        }
+        *self = next;
+        Ok(range)
+    }
+
     pub fn unmap(&mut self, start: u64, length: u64) -> Result<Range<u64>, VmError> {
         let range = mapping_range(start, length)?;
         self.change(range.clone(), None)?;
@@ -318,6 +338,25 @@ fn overlaps(left: &Range<u64>, right: &Range<u64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_mapping_splits_backing_and_rejects_invalid_ranges_atomically() {
+        let mut map = Map::new();
+        let rw = Protection::READ_WRITE;
+        let rx = Protection::from_bits(5).unwrap();
+        let base = map.map_backed(0, 3 * PAGE_SIZE, rw, |_| Some(1)).unwrap();
+        let mid = base + PAGE_SIZE;
+        assert_eq!(map.replace(mid, 1, rx, Some(2)), Ok(mid..mid + PAGE_SIZE));
+        assert_eq!(map.replace(mid + 1, 1, rw, None), Err(VmError::Invalid));
+        assert_eq!(map.replace(mid, u64::MAX, rw, None), Err(VmError::Invalid));
+        assert_eq!(map.backing_at(base), Some(&1));
+        assert_eq!(map.backing_at(mid), Some(&2));
+        assert_eq!(map.protection(mid), Some(rx));
+        assert_eq!(map.backing_at(mid + PAGE_SIZE), Some(&1));
+        map.replace(mid, PAGE_SIZE, rw, None).unwrap();
+        assert_eq!(map.backing_at(mid), None);
+        assert_eq!(map.protection(mid), Some(rw));
+    }
 
     #[test]
     fn splits_protection_and_reuses_unmapped_holes() {

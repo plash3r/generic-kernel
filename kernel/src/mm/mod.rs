@@ -379,14 +379,32 @@ impl UserAddressSpace {
         self.vm.map(hint, length, Protection::from_bits(bits)?)
     }
 
-    pub fn mmap_file(&mut self, node: OpenNode, length: u64, bits: u64) -> Result<u64, VmError> {
+    pub fn mmap_private(
+        &mut self,
+        hint: u64,
+        length: u64,
+        bits: u64,
+        fixed: bool,
+        file: Option<(OpenNode, u64, u64)>,
+    ) -> Result<u64, VmError> {
         let protection = Protection::from_bits(bits)?;
-        self.vm.map_backed(0, length, protection, |origin| {
-            Some(Backing {
+        let backing = |origin| {
+            file.map(|(node, offset, length)| Backing {
                 origin,
-                source: Source::File { node, length },
+                source: Source::File {
+                    node,
+                    offset,
+                    length,
+                },
             })
-        })
+        };
+        if fixed {
+            let replaced = self.vm.replace(hint, length, protection, backing(hint))?;
+            self.release_pages(replaced);
+            Ok(hint)
+        } else {
+            self.vm.map_backed(hint, length, protection, backing)
+        }
     }
 
     pub fn mmap_shared(
@@ -422,13 +440,22 @@ impl UserAddressSpace {
         let base = address & !(PAGE_SIZE - 1);
         let Some(Backing {
             origin,
-            source: Source::File { node, length },
+            source:
+                Source::File {
+                    node,
+                    length,
+                    offset,
+                },
         }) = self.vm.backing_at(base)
         else {
             return Ok(None);
         };
-        let start = base - origin;
-        let end = (start + PAGE_SIZE).min(*length);
+        let start = offset.checked_add(base - origin).ok_or(VmError::Invalid)?;
+        // Zero-fill the last partial page, fault on pages wholly beyond EOF.
+        if start >= *length {
+            return Err(VmError::Unmapped);
+        }
+        let end = start.saturating_add(PAGE_SIZE).min(*length);
         Ok(Some(FilePage {
             node: *node,
             range: start as usize..end as usize,

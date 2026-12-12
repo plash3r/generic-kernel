@@ -15,7 +15,11 @@ pub(super) struct Backing {
 
 #[derive(Clone)]
 pub(super) enum Source {
-    File { node: OpenNode, length: u64 },
+    File {
+        node: OpenNode,
+        length: u64,
+        offset: u64,
+    },
     Shared(Arc<SharedMemory>),
 }
 
@@ -23,12 +27,17 @@ impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (
-                Self::File { node, length },
+                Self::File {
+                    node,
+                    length,
+                    offset,
+                },
                 Self::File {
                     node: other_node,
                     length: other_len,
+                    offset: other_offset,
                 },
-            ) => node == other_node && length == other_len,
+            ) => node == other_node && length == other_len && offset == other_offset,
             (Self::Shared(left), Self::Shared(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }

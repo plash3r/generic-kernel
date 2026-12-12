@@ -35,7 +35,7 @@ pub enum Action {
 
 pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
     use crate::process as proc;
-    let [fd, buffer, count, flags, _, offset] = args;
+    let [fd, buffer, count, flags, map_fd, offset] = args;
     let result = |r: Result<u64, u64>| r.unwrap_or_else(errno);
     let value = match number {
         20 => result(writev(fd as u32 as u64, buffer, count)),
@@ -74,7 +74,18 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
         72 if buffer == 2 => result(proc::fd_cloexec(fd as u32 as u64, Some(count & 1 != 0))),
         14 => result(signal_mask(fd, buffer, count, flags)),
         3 => result(proc::close_fd(fd as u32 as u64)),
-        9 if flags == 0x22 && offset == 0 => result(proc::with_vm(|vm| vm.mmap(0, buffer, count))),
+        // MAP_PRIVATE, optionally MAP_FIXED and/or MAP_ANONYMOUS.
+        9 if matches!(flags, 0x22 | 0x32) && offset == 0 => result(proc::with_vm(|vm| {
+            vm.mmap_private(fd, buffer, count, flags == 0x32, None)
+        })),
+        9 if matches!(flags, 2 | 0x12) => result(proc::map_private_file(
+            map_fd as u32 as u64,
+            fd,
+            buffer,
+            count,
+            offset,
+            flags == 0x12,
+        )),
         9 => errno(EINVAL),
         10 => result(proc::with_vm(|vm| vm.linux_mprotect(fd, buffer, count))),
         11 => result(proc::with_vm(|vm| vm.munmap(fd, buffer))),

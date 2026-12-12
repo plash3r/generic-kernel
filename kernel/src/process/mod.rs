@@ -1196,7 +1196,40 @@ pub fn map_file(fd: u64, length: u64, protection: u64) -> Result<u64, u64> {
     if length == 0 || length > file_length {
         return Err(EINVAL);
     }
-    with_vm(|space| space.mmap_file(file.node, length, protection))
+    with_vm(|space| space.mmap_private(0, length, protection, false, Some((file.node, 0, length))))
+}
+
+pub fn map_private_file(
+    fd: u64,
+    hint: u64,
+    length: u64,
+    protection: u64,
+    offset: u64,
+    fixed: bool,
+) -> Result<u64, u64> {
+    if offset % PAGE_SIZE != 0
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > i64::MAX as u64)
+    {
+        return Err(EINVAL);
+    }
+    let FdKind::File(file) = descriptor(fd)? else {
+        return Err(EBADF);
+    };
+    if file.flags & OPEN_READ == 0 {
+        return Err(EBADF);
+    }
+    let size = crate::fs::file_mapping_length(file.node).map_err(fs_error)?;
+    with_vm(|space| {
+        space.mmap_private(
+            hint,
+            length,
+            protection,
+            fixed,
+            Some((file.node, offset, size)),
+        )
+    })
 }
 
 pub fn create_shared_memory(length: u64) -> Result<u64, u64> {
