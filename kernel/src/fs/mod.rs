@@ -306,7 +306,7 @@ pub fn read_executable(path: &str, actor: Owner) -> Result<Vec<u8>, VfsError> {
 }
 
 fn executable_bytes(vfs: &Vfs, path: &str, actor: Owner) -> Result<Vec<u8>, VfsError> {
-    const MAX_ELF_BYTES: usize = 256 * 1024;
+    const MAX_ELF_BYTES: usize = 2 * 1024 * 1024;
     let node = vfs.open_as(path, actor, Permissions::SEARCH)?;
     let metadata = vfs.node_metadata(node)?;
     if metadata.kind != NodeKind::File {

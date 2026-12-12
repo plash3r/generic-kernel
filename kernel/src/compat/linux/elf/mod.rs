@@ -36,11 +36,14 @@ pub fn stack(
     page[arg..4095].copy_from_slice(name.as_bytes());
     let base = top - 4096;
     let argv0 = base + arg as u64;
+    let argc = name.split('\0').count();
+    let env = b"PATH=/bin";
+    let env_offset = arg.checked_sub(env.len() + 1).ok_or("stack overflow")?;
+    page[env_offset..arg - 1].copy_from_slice(env);
     let words = [
-        1,
-        argv0,
-        0,
-        0, // argc, argv, empty envp
+        0, // argv terminator
+        base + env_offset as u64,
+        0, // envp terminator
         3,
         phdr,
         4,
@@ -68,8 +71,18 @@ pub fn stack(
         0,
         0,
     ];
-    let start = arg.checked_sub(words.len() * 8).ok_or("stack overflow")? & !15;
-    for (slot, value) in page[start..].chunks_exact_mut(8).zip(words) {
+    let start = env_offset
+        .checked_sub((1 + argc + words.len()) * 8)
+        .ok_or("stack overflow")?
+        & !15;
+    let mut address = argv0;
+    let pointers = name.split('\0').map(|value| {
+        let ptr = address;
+        address += value.len() as u64 + 1;
+        ptr
+    });
+    let entries = core::iter::once(argc as u64).chain(pointers).chain(words);
+    for (slot, value) in page[start..].chunks_exact_mut(8).zip(entries) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
     Ok(base + start as u64)

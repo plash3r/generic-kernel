@@ -152,7 +152,7 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
                 _ => EINVAL,
             }
         }
-        SYS_SPAWN => match user_path(arg0, arg1) {
+        SYS_SPAWN => match user_command(arg0, arg1, arg2 == SPAWN_LINUX_X86_64) {
             Ok(path) => crate::process::spawn_child(&path, arg2).unwrap_or_else(|error| error),
             Err(error) => error,
         },
@@ -296,13 +296,17 @@ fn file_operation(number: u64, address: u64, size: u64, argument: u64) -> Result
 }
 
 fn user_path(address: u64, size: u64) -> Result<alloc::string::String, u64> {
+    user_command(address, size, false)
+}
+
+fn user_command(address: u64, size: u64, arguments: bool) -> Result<alloc::string::String, u64> {
     let len = usize::try_from(size).map_err(|_| E2BIG)?;
     if len == 0 || len > 1024 {
         return Err(EINVAL);
     }
     let bytes = crate::mm::copy_from_user(address, len, 1024).map_err(|_| EFAULT)?;
     let path = alloc::string::String::from_utf8(bytes).map_err(|_| EINVAL)?;
-    if !path.starts_with('/') || path.contains('\0') {
+    if !path.starts_with('/') || (!arguments && path.contains('\0')) {
         return Err(EINVAL);
     }
     Ok(path)

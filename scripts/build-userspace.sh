@@ -20,6 +20,9 @@ if [[ "$mode" == smoke ]]; then
   "${CLANG:-clang}" -target x86_64-linux-gnu -c tests/userspace/linux.S -o "$out/linux.o"
   "${LLD:-ld.lld}" -m elf_x86_64 -static -o "$out/linux-probe" "$out/linux.o"
   binaries+=(--binary linux-probe "$out/linux-probe")
+  if [[ -n "${GENERIC_BUSYBOX_ELF:-}" ]]; then
+    binaries+=(--binary busybox "$GENERIC_BUSYBOX_ELF")
+  fi
   for fault in illegal divide page; do
     "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"FAULT_${fault}" \
       -c tests/userspace/fault.S -o "$out/fault-$fault.o"

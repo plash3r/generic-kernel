@@ -1,7 +1,8 @@
 # Generic OS roadmap
 
-**Next compatibility target** — run an unmodified static Linux x86_64 BusyBox
-shell under Generic in QEMU. Start alongside storage work. Full ext4, SMP
+**Next compatibility target** — run a BusyBox shell pipeline under Generic
+in QEMU. Static Alpine BusyBox already runs individual commands.
+Full ext4, SMP
 and native x128 are independent milestones. The numbered areas below track
 subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
 
@@ -76,13 +77,12 @@ Track failures by binary, ABI and missing behavior.
 
 ### 1. Linux ELF and BusyBox
 
-- In progress. A static Linux x86_64 ET_EXEC probe runs with a minimal
-  startup stack, auxiliary vector and five syscall handlers. See
-  [userspace ABI](USERSPACE.md#linux-x86-64-preview) for limits.
-- Next, pin a static BusyBox build, trace its startup on Linux and add
-  arguments, environment, errno and structure conversions, descriptors, pipes, process
-  creation, exec, wait, signal delivery and memory operations as exercised
-  by pinned upstream binaries.
+- In progress. Alpine x86_64 busybox-static 1.37.0-r21 runs echo, cat
+  and a noninteractive shell with builtins in QEMU. Reproduce with
+  `bash tests/busybox_smoke.sh`. See [ABI limits](USERSPACE.md#linux-x86-64-preview).
+- Next, trace the pipeline below and implement Linux pipe and descriptor
+  duplication, process creation, exec, wait and child signal semantics.
+  Continue extending memory and filesystem operations against upstream probes.
 - **Pass** when an unmodified static Linux BusyBox runs
   `busybox sh -c 'echo generic | busybox cat'` with BusyBox on PATH, prints
   `generic`, exits successfully and leaves no unreaped children.

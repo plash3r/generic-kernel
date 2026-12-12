@@ -39,6 +39,31 @@ extern "C" fn generic_main() -> ! {
     let fd = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_READ | OPEN_WRITE);
     assert!(!is_error(fd));
     assert_eq!(write(fd, b"abcd"), 4);
+    let child = path_call(
+        SYS_SPAWN,
+        b"/bin/busybox\0echo\0GENERIC BUSYBOX: echo",
+        SPAWN_LINUX_X86_64,
+    );
+    if child != ENOENT {
+        assert!(!is_error(child));
+        assert_eq!(wait_status(child), 0);
+        let cat = path_call(
+            SYS_SPAWN,
+            b"/bin/busybox\0cat\0/tmp/uapi-probe",
+            SPAWN_LINUX_X86_64,
+        );
+        assert!(!is_error(cat));
+        assert_eq!(wait_status(cat), 0);
+        print(b"\n");
+        let shell = path_call(
+            SYS_SPAWN,
+            b"/bin/busybox\0sh\0-c\0test -f /tmp/uapi-probe && echo GENERIC BUSYBOX: shell $PATH",
+            SPAWN_LINUX_X86_64,
+        );
+        assert!(!is_error(shell));
+        assert_eq!(wait_status(shell), 0);
+        print(b"GENERIC BUSYBOX: children reaped\n");
+    }
     let duplicate = call(SYS_DUP, fd, 0, 0);
     assert!(!is_error(duplicate));
     assert_eq!(call(SYS_SEEK, duplicate, 0, 0), 0);

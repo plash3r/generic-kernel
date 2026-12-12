@@ -522,12 +522,13 @@ fn prepare_program(
     actor: Owner,
     linux: bool,
 ) -> Result<Program, u64> {
-    let bytes = crate::fs::read_executable(&name, actor).map_err(fs_error)?;
+    let executable = name.split('\0').next().ok_or(EINVAL)?;
+    let bytes = crate::fs::read_executable(executable, actor).map_err(fs_error)?;
     let (entry, address_space, stack_top) =
         load_program(&bytes, stack_pages, linux.then_some((&name, actor))).map_err(|_| ENOENT)?;
     Ok(Program {
         stack_top,
-        name,
+        name: String::from(executable),
         entry,
         address_space,
     })

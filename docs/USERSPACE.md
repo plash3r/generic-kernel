@@ -137,14 +137,29 @@ Pass `SPAWN_LINUX_X86_64` as the third argument of native `SYS_SPAWN`
 to request a Linux startup stack. Zero selects the existing Generic stack.
 Static x86-64 ET_EXEC images must map their program headers in a readable
 load segment. The loader rejects PT_INTERP and PT_DYNAMIC on this path.
-It passes the path as argv[0], an empty environment and a partial auxiliary
-vector with program header, page size, entry, identity and executable name
-information. Additional arguments, AT_RANDOM, libc startup and dynamic
-linking remain open.
+For Linux launches the length-delimited UTF-8 input contains an absolute
+executable path followed by optional NUL-separated arguments (1024 bytes
+total). The path becomes argv[0]. A trailing separator adds an empty argument.
+The first stack page must fit all strings, pointers, PATH=/bin and the partial
+auxiliary vector. AT_RANDOM and dynamic linking remain open. The ELF file
+limit is 2 MiB. The kernel heap is 8 MiB to hold the ramfs image, executable
+copy and kernel allocations during loading.
 
-The instruction selects the interface for every process. Native int 0x80
-retains Generic numbering. SYSCALL accepts Linux write (1), getpid (39),
-exit (60), gettid (186) and exit_group (231). Unknown calls return -ENOSYS.
-Writes can return a short count at 4096 bytes. Native descriptors and access
-checks apply. The stack flag confers no privileges. The entry scratch space
-and privilege stack are single-CPU only and must become per-CPU before SMP.
+Native int 0x80 retains Generic numbering. SYSCALL decodes the six Linux
+x86-64 arguments and returns negative Linux errno values. Unknown calls
+return -ENOSYS. The stack flag confers no privileges. The entry scratch
+space and privilege stack are single-CPU only.
+
+| Linux calls | Current scope |
+|---|---|
+| read, write, close | Native descriptors, up to 4096 bytes per transfer |
+| open, openat | Existing absolute UTF-8 paths, access mode and O_LARGEFILE |
+| stat | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
+| brk, mmap, munmap | Generic heap and private anonymous mappings, no MAP_FIXED |
+| arch_prctl | ARCH_SET_FS and ARCH_GET_FS |
+| getpid, gettid, exit, exit_group | Native process and thread lifecycle |
+| getuid, geteuid, getgid, getegid, setuid, setgid | Single native UID/GID pair, no saved IDs |
+| rt_sigprocmask | Eight-byte mask limited to signals supported by Generic |
+
+The BusyBox smoke test uses static musl. Success does not imply support
+for all startup calls, interactive job control, pipelines or other applets.

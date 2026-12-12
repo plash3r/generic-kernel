@@ -57,3 +57,17 @@ AT_PAGESZ, совпадение PID и TID основного потока, EBAD
 Она вывела `LINUX ABI: static ELF write verified` и завершилась с кодом 42.
 Родитель в Generic проверил статус через SYS_WAIT и отдельно проверил
 ENOSYS. На хосте неизвестный вызов с номером −1 вернул EPERM.
+
+## 2026-12-12 — Alpine BusyBox
+
+Команда `bash tests/busybox_smoke.sh` проверяет SHA-256 пакета Alpine 3.22
+и исполняемого файла busybox-static 1.37.0-r21 для x86_64. Для автономной
+проверки задайте `GENERIC_BUSYBOX_ELF` с путём к тому же файлу. SHA-256 ELF
+`f4da89750171ad460aba91b10594106f729ac0ea168de6f63ef9a2f47948a063`.
+
+В QEMU 10.0.13 (qemu64, 256 МиБ, один CPU) родитель Generic запускает три
+процесса и проверяет код 0 через SYS_WAIT. Команда echo печатает маркер,
+cat читает четыре байта из файла, созданного родителем, а sh -c выполняет
+`test -f /tmp/uapi-probe && echo GENERIC BUSYBOX: shell $PATH`.
+Сценарий сверяет строки вывода в `build/busybox.log`. Сборка без переменной
+окружения и без этого сценария не загружает и не включает BusyBox.

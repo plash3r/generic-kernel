@@ -191,12 +191,7 @@ generic_linux_entry:
     push qword ptr [rip + LINUX_CS]
     push rcx
     PUSH_USER_REGISTERS
-    mov rdi, [rsp + {rax_offset}]
-    mov rsi, [rsp + 72]
-    mov rdx, [rsp + 64]
-    mov rcx, [rsp + 88]
-    mov r8, [rsp + 120]
-    mov r9, [rsp + 144]
+    mov rdi, rsp
     sub rsp, 512
     fxsave64 [rsp]
     call generic_linux_dispatch
@@ -573,14 +568,9 @@ struct LinuxResult {
     exit: u64,
 }
 #[no_mangle]
-extern "C" fn generic_linux_dispatch(
-    number: u64,
-    a: u64,
-    b: u64,
-    c: u64,
-    rip: u64,
-    rsp: u64,
-) -> LinuxResult {
+extern "C" fn generic_linux_dispatch(frame: &TrapFrame) -> LinuxResult {
+    let (rip, rsp) = (frame.rip, frame.rsp);
+    let r = &frame.registers;
     LAST_CPL.store(3, Ordering::SeqCst);
     use crate::compat::linux::syscall::{dispatch, Action};
     // IRETQ faults in ring 0 on a noncanonical return frame.
@@ -591,7 +581,10 @@ extern "C" fn generic_linux_dispatch(
             exit: 1,
         };
     }
-    match dispatch(number, a, b, c) {
+    match dispatch(
+        r[RAX_SLOT],
+        [r[RDI_SLOT], r[8], r[RDX_SLOT], r[5], r[7], r[6]],
+    ) {
         Action::Exit(value) => LinuxResult { value, exit: 1 },
         Action::ThreadExit(value) => LinuxResult { value, exit: 2 },
         Action::Return(value) => LinuxResult { value, exit: 0 },
