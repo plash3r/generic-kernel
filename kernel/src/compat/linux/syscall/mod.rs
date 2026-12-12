@@ -38,6 +38,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
     let [fd, buffer, count, flags, _, offset] = args;
     let result = |r: Result<u64, u64>| r.unwrap_or_else(errno);
     let value = match number {
+        20 => result(writev(fd as u32 as u64, buffer, count)),
         22 => result(pipe(fd)),
         293 if buffer == 0 => result(pipe(fd)),
         32 => result(proc::dup_fd(fd as u32 as u64)),
@@ -52,6 +53,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
             Ok(None) => return Action::Wait,
             Err(e) => errno(e),
         },
+        63 => result(uname(fd)),
         60 => return Action::ThreadExit(fd & 255),
         231 => return Action::Exit(fd & 255),
         1 => {
@@ -200,7 +202,7 @@ fn signal_mask(how: u64, set: u64, old: u64, size: u64) -> Result<u64, u64> {
 pub(crate) fn wait_key(number: u64, fd: u64) -> Option<crate::sched::WaitKey> {
     let op = match number {
         0 => SYS_READ,
-        1 => SYS_WRITE,
+        1 | 20 => SYS_WRITE,
         61 => SYS_WAIT,
         _ => return None,
     };
@@ -290,4 +292,49 @@ fn exec(address: u64, args: u64, environment: u64) -> Result<(), u64> {
         Ok(0)
     })
     .map(|_| ())
+}
+
+// Linux x86-64 new_utsname contains six NUL-padded fields.
+fn uname(destination: u64) -> Result<u64, u64> {
+    let mut bytes = [0u8; 65 * 6];
+    let fields = [
+        "Generic",
+        "generic",
+        env!("CARGO_PKG_VERSION"),
+        "Generic Kernel",
+        "x86_64",
+        "",
+    ];
+    for (field, value) in bytes.chunks_exact_mut(65).zip(fields) {
+        let size = value.len().min(64);
+        field[..size].copy_from_slice(&value.as_bytes()[..size]);
+    }
+    crate::mm::copy_to_user(destination, &bytes, bytes.len()).map_err(|_| EFAULT)?;
+    Ok(0)
+}
+
+// Gather up to one pipe buffer so a short write can be retried atomically.
+fn writev(fd: u64, address: u64, count: u64) -> Result<u64, u64> {
+    if count > 1024 {
+        return Err(EINVAL);
+    }
+    let mut buffer = [0; 4096];
+    let mut used = 0;
+    for index in 0..count {
+        let ptr = address.checked_add(index * 16).ok_or(EFAULT)?;
+        let vector = crate::mm::copy_from_user(ptr, 16, 16).map_err(|_| EFAULT)?;
+        let source = u64::from_le_bytes(vector[..8].try_into().unwrap());
+        let length = u64::from_le_bytes(vector[8..].try_into().unwrap());
+        if length > isize::MAX as u64 {
+            return Err(EINVAL);
+        }
+        let n = (length as usize).min(buffer.len() - used);
+        let chunk = crate::mm::copy_from_user(source, n, 4096).map_err(|_| EFAULT)?;
+        buffer[used..used + n].copy_from_slice(&chunk);
+        used += n;
+        if used == buffer.len() {
+            break;
+        }
+    }
+    crate::process::write_current_fd(fd, &buffer[..used]).map(|n| n as u64)
 }

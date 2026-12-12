@@ -16,7 +16,7 @@ impl VirtualFs {
     fn lookup_fixed(&self, parent: Inode) -> Option<&'static [(&'static str, Inode)]> {
         match (self, parent) {
             (Self::Dev, ROOT) => Some(&[("null", 2), ("zero", 3), ("console", 4)]),
-            (Self::Proc, ROOT) => Some(&[("uptime", 2), ("meminfo", 3)]),
+            (Self::Proc, ROOT) => Some(&[("uptime", 2), ("meminfo", 3), ("version", 4)]),
             (Self::Sys { .. }, ROOT) => Some(&[("kernel", 2), ("devices", 3)]),
             (Self::Sys { .. }, 2) => Some(&[("abi_version", 4), ("arch", 5)]),
             (Self::Sys { block_device: true }, 3) => Some(&[("virtio-blk", 6)]),
@@ -35,6 +35,9 @@ impl VirtualFs {
             (Self::Proc, 2) => {
                 let ms = arch::timer::millis();
                 Some(format!("{}.{:03}\n", ms / 1_000, ms % 1_000))
+            }
+            (Self::Proc, 4) => {
+                Some(concat!("Generic Kernel ", env!("CARGO_PKG_VERSION"), " x86_64\n").to_string())
             }
             (Self::Proc, 3) => {
                 let memory = mm::stats();
