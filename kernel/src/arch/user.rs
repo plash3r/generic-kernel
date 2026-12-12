@@ -197,6 +197,13 @@ generic_linux_entry:
     call generic_linux_dispatch
     fxrstor64 [rsp]
     add rsp, 512
+    cmp rdx, 3
+    je .Lgeneric_user_exec
+    cmp rdx, 8
+    jb .Llinux_normal
+    mov byte ptr [rip + GENERIC_USER_EVENT], dl
+    jmp .Lgeneric_save_context
+.Llinux_normal:
     cmp rdx, 2
     jne .Llinux_check_exit
     mov byte ptr [rip + GENERIC_USER_EVENT], 7
@@ -426,6 +433,26 @@ pub fn enter(
         if kind == 3 {
             return Execution::ReplaceImage;
         }
+        if kind == 8 {
+            let value = process::fork_current(&context)
+                .unwrap_or_else(crate::compat::linux::syscall::errno);
+            context.set_return_value(value);
+            continue;
+        }
+        if kind == 9 {
+            let r = &context.frame.registers;
+            if let Some(key) = crate::compat::linux::syscall::wait_key(r[RAX_SLOT], r[RDI_SLOT]) {
+                if process::has_pending_signal() || on_suspend(Suspension::Wait(key)) {
+                    context.set_return_value((-4i64) as u64);
+                } else {
+                    // Retry the two-byte SYSCALL after revalidating all arguments.
+                    context.frame.rip -= 2;
+                }
+            } else {
+                context.set_return_value((-9i64) as u64);
+            }
+            continue;
+        }
         if kind == 4 {
             let result = crate::process::fork_current(&context).unwrap_or_else(|error| error);
             context.set_return_value(result);
@@ -585,6 +612,9 @@ extern "C" fn generic_linux_dispatch(frame: &TrapFrame) -> LinuxResult {
         r[RAX_SLOT],
         [r[RDI_SLOT], r[8], r[RDX_SLOT], r[5], r[7], r[6]],
     ) {
+        Action::Fork => LinuxResult { value: 0, exit: 8 },
+        Action::Exec => LinuxResult { value: 0, exit: 3 },
+        Action::Wait => LinuxResult { value: 0, exit: 9 },
         Action::Exit(value) => LinuxResult { value, exit: 1 },
         Action::ThreadExit(value) => LinuxResult { value, exit: 2 },
         Action::Return(value) => LinuxResult { value, exit: 0 },

@@ -154,6 +154,10 @@ space and privilege stack are single-CPU only.
 |---|---|
 | read, write, close | Native descriptors, up to 4096 bytes per transfer |
 | open, openat | Existing absolute UTF-8 paths, access mode and O_LARGEFILE |
+| pipe, pipe2, dup, dup2 | Blocking anonymous pipes, zero pipe2 flags, up to 256 descriptor slots |
+| fork | Copy-on-write address space, inherited descriptors and calling thread context |
+| execve | Absolute UTF-8 executable paths, static ET_EXEC, single-threaded callers, up to 64 argv and 64 envp entries sharing one startup page |
+| wait4 | Positive PID or -1, blocking or WNOHANG, null rusage, exit and signal status |
 | stat | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
 | brk, mmap, munmap | Generic heap and private anonymous mappings, no MAP_FIXED |
 | arch_prctl | ARCH_SET_FS and ARCH_GET_FS |
@@ -162,4 +166,8 @@ space and privilege stack are single-CPU only.
 | rt_sigprocmask | Eight-byte mask limited to signals supported by Generic |
 
 The BusyBox smoke test uses static musl. Success does not imply support
-for all startup calls, interactive job control, pipelines or other applets.
+for all startup calls, interactive job control or other applets. The shell
+pipeline uses blocking reads and waits. The kernel saves the syscall frame
+and retries after a scheduler wakeup. A successful execve replaces argv
+and envp with the supplied byte strings and sets AT_EXECFN separately.
+The original Generic spawn path still supplies PATH=/bin by default.

@@ -1,11 +1,19 @@
 //! Initial x86-64 process stack for static ET_EXEC images.
 use kernel_core::{elf::ElfImage, vfs::Owner};
 
+#[derive(Clone, Copy)]
+pub struct Startup<'a> {
+    pub path: &'a str,
+    // argv omits the final NUL. env includes it to distinguish empty envp.
+    pub argv: &'a [u8],
+    pub env: &'a [u8],
+    pub owner: Owner,
+}
+
 pub fn stack(
     image: &ElfImage<'_>,
     bytes: &[u8],
-    name: &str,
-    owner: Owner,
+    startup: Startup,
     top: u64,
     page: &mut [u8; 4096],
 ) -> Result<u64, &'static str> {
@@ -29,21 +37,24 @@ pub fn stack(
             s.virtual_address.checked_add((offset - start) as u64)
         })
         .ok_or("Linux program headers must be mapped")?;
-    let arg = page
-        .len()
-        .checked_sub(name.len() + 1)
-        .ok_or("argument too long")?;
-    page[arg..4095].copy_from_slice(name.as_bytes());
+    let Startup {
+        path,
+        argv,
+        env,
+        owner,
+    } = startup;
     let base = top - 4096;
-    let argv0 = base + arg as u64;
-    let argc = name.split('\0').count();
-    let env = b"PATH=/bin";
-    let env_offset = arg.checked_sub(env.len() + 1).ok_or("stack overflow")?;
-    page[env_offset..arg - 1].copy_from_slice(env);
+    let exec = 4096usize
+        .checked_sub(path.len() + 1)
+        .ok_or("stack overflow")?;
+    page[exec..4095].copy_from_slice(path.as_bytes());
+    let arg = exec.checked_sub(argv.len() + 1).ok_or("stack overflow")?;
+    page[arg..exec - 1].copy_from_slice(argv);
+    let env_offset = arg.checked_sub(env.len()).ok_or("stack overflow")?;
+    page[env_offset..arg].copy_from_slice(env);
+    let argc = argv.split(|&v| v == 0).count();
+    let envc = env.iter().filter(|&&b| b == 0).count();
     let words = [
-        0, // argv terminator
-        base + env_offset as u64,
-        0, // envp terminator
         3,
         phdr,
         4,
@@ -67,21 +78,30 @@ pub fn stack(
         23,
         0,
         31,
-        argv0,
+        base + exec as u64,
         0,
         0,
     ];
     let start = env_offset
-        .checked_sub((1 + argc + words.len()) * 8)
+        .checked_sub((3 + argc + envc + words.len()) * 8)
         .ok_or("stack overflow")?
         & !15;
-    let mut address = argv0;
-    let pointers = name.split('\0').map(|value| {
+    let mut address = base + arg as u64;
+    let pointers = argv.split(|&v| v == 0).map(|value| {
         let ptr = address;
         address += value.len() as u64 + 1;
         ptr
     });
-    let entries = core::iter::once(argc as u64).chain(pointers).chain(words);
+    let env_ptrs = env
+        .iter()
+        .enumerate()
+        .filter_map(|(i, _)| (i == 0 || env[i - 1] == 0).then_some(base + (env_offset + i) as u64));
+    let entries = core::iter::once(argc as u64)
+        .chain(pointers)
+        .chain([0])
+        .chain(env_ptrs)
+        .chain([0])
+        .chain(words);
     for (slot, value) in page[start..].chunks_exact_mut(8).zip(entries) {
         slot.copy_from_slice(&value.to_le_bytes());
     }

@@ -62,6 +62,13 @@ extern "C" fn generic_main() -> ! {
         );
         assert!(!is_error(shell));
         assert_eq!(wait_status(shell), 0);
+        let pipeline = path_call(
+            SYS_SPAWN,
+            b"/bin/busybox\0sh\0-c\0echo generic | busybox cat",
+            SPAWN_LINUX_X86_64,
+        );
+        assert!(!is_error(pipeline));
+        assert_eq!(wait_status(pipeline), 0);
         print(b"GENERIC BUSYBOX: children reaped\n");
     }
     let duplicate = call(SYS_DUP, fd, 0, 0);

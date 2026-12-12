@@ -1,4 +1,5 @@
 use crate::arch::user::{Execution, Exit, Suspension, UserContext};
+use crate::compat::linux::elf::Startup;
 use crate::security::Credentials;
 use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -492,9 +493,11 @@ pub use preemption_smoke::run as preemption_smoke_test;
 
 #[cfg(feature = "smoke")]
 pub fn uapi_smoke_test() {
+    let processes_before = PROCESSES.lock().len();
     let free_before = crate::mm::stats().physical_free;
     let tasks_before = crate::sched::stats().total;
     assert_eq!(run_program("/bin/uapi-probe", 16), Ok(Exit::Status(0)));
+    assert_eq!(PROCESSES.lock().len(), processes_before);
     assert_eq!(crate::mm::stats().physical_free, free_before);
     assert_eq!(crate::sched::stats().total, tasks_before);
 }
@@ -524,8 +527,17 @@ fn prepare_program(
 ) -> Result<Program, u64> {
     let executable = name.split('\0').next().ok_or(EINVAL)?;
     let bytes = crate::fs::read_executable(executable, actor).map_err(fs_error)?;
-    let (entry, address_space, stack_top) =
-        load_program(&bytes, stack_pages, linux.then_some((&name, actor))).map_err(|_| ENOENT)?;
+    let (entry, address_space, stack_top) = load_program(
+        &bytes,
+        stack_pages,
+        linux.then_some(Startup {
+            path: executable,
+            argv: name.as_bytes(),
+            env: b"PATH=/bin\0",
+            owner: actor,
+        }),
+    )
+    .map_err(|_| ENOENT)?;
     Ok(Program {
         stack_top,
         name: String::from(executable),
@@ -541,20 +553,19 @@ pub fn validate_executable(bytes: &[u8]) -> Result<(), &'static str> {
 fn load_program(
     bytes: &[u8],
     stack_pages: u64,
-    linux: Option<(&str, Owner)>,
+    linux: Option<Startup>,
 ) -> Result<(u64, crate::mm::UserAddressSpace, u64), &'static str> {
     let image = ElfImage::parse(bytes).map_err(|_| "invalid userspace ELF")?;
     let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
     load_image(&image, &mut address_space)?;
     let mut stack_top = USER_STACK_TOP;
     for page in 1..=stack_pages {
-        if let (1, Some((name, owner))) = (page, linux) {
+        if let (1, Some(startup)) = (page, linux) {
             let mut initial = [0; 4096];
             stack_top = crate::compat::linux::elf::stack(
                 &image,
                 bytes,
-                name,
-                owner,
+                startup,
                 USER_STACK_TOP,
                 &mut initial,
             )?;
@@ -567,6 +578,10 @@ fn load_program(
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {
+    queue_image(path, None)
+}
+
+pub fn queue_image(path: String, args: Option<(&[u8], &[u8])>) -> Result<(), u64> {
     let actor = with_current(|process| {
         if process
             .threads
@@ -579,7 +594,28 @@ pub fn queue_exec(path: String) -> Result<(), u64> {
         }
         Ok(process.credentials.file_owner())
     })?;
-    let image = prepare_program(path, 16, actor, false)?;
+    let image = if let Some((argv, env)) = args {
+        let bytes = crate::fs::read_executable(&path, actor).map_err(fs_error)?;
+        let (entry, address_space, stack_top) = load_program(
+            &bytes,
+            16,
+            Some(Startup {
+                path: &path,
+                argv,
+                env,
+                owner: actor,
+            }),
+        )
+        .map_err(|_| EINVAL)?;
+        Program {
+            name: path,
+            entry,
+            address_space,
+            stack_top,
+        }
+    } else {
+        prepare_program(path, 16, actor, false)?
+    };
     with_current(|process| {
         process.pending_image = Some(image);
         Ok(())
@@ -835,6 +871,29 @@ pub fn close_fd(fd: u64) -> Result<u64, u64> {
             .and_then(Option::take)
             .ok_or(EBADF)?;
         Ok(0)
+    })
+}
+
+pub fn dup_to(source: u64, target: u64) -> Result<u64, u64> {
+    if target >= 256 {
+        return Err(EBADF);
+    }
+    with_current(|process| {
+        let fd = process
+            .fds
+            .get(source as usize)
+            .and_then(Clone::clone)
+            .ok_or(EBADF)?;
+        let len = target as usize + 1;
+        if process.fds.len() < len {
+            process
+                .fds
+                .try_reserve(len - process.fds.len())
+                .map_err(|_| ENOMEM)?;
+            process.fds.resize(len, None);
+        }
+        process.fds[target as usize] = Some(fd);
+        Ok(target)
     })
 }
 

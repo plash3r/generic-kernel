@@ -1,8 +1,9 @@
 # Generic OS roadmap
 
-**Next compatibility target** — run a BusyBox shell pipeline under Generic
-in QEMU. Static Alpine BusyBox already runs individual commands.
-Full ext4, SMP
+**Next compatibility target** — load a dynamically linked Linux x86_64
+program with its musl interpreter from a test root filesystem. Alpine is
+the first integration target. Keep ELF, syscall and VFS behavior independent
+of distribution packaging. Full ext4, SMP
 and native x128 are independent milestones. The numbered areas below track
 subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
 
@@ -77,15 +78,14 @@ Track failures by binary, ABI and missing behavior.
 
 ### 1. Linux ELF and BusyBox
 
-- In progress. Alpine x86_64 busybox-static 1.37.0-r21 runs echo, cat
-  and a noninteractive shell with builtins in QEMU. Reproduce with
-  `bash tests/busybox_smoke.sh`. See [ABI limits](USERSPACE.md#linux-x86-64-preview).
-- Next, trace the pipeline below and implement Linux pipe and descriptor
-  duplication, process creation, exec, wait and child signal semantics.
-  Continue extending memory and filesystem operations against upstream probes.
-- **Pass** when an unmodified static Linux BusyBox runs
-  `busybox sh -c 'echo generic | busybox cat'` with BusyBox on PATH, prints
-  `generic`, exits successfully and leaves no unreaped children.
+- **Acceptance test passed** in QEMU with unmodified Alpine x86_64
+  busybox-static 1.37.0-r21. The shell runs
+  `busybox sh -c 'echo generic | busybox cat'` with PATH=/bin, prints
+  `generic` and exits successfully. Process count, scheduler task count
+  and free physical memory return to baseline.
+- Reproduce with `bash tests/busybox_smoke.sh`. Keep the independent static
+  ELF probe in regular smoke builds. See [ABI limits](USERSPACE.md#linux-x86-64-preview).
+  Full SIGCHLD handling and interactive job control remain open.
 
 ### 2. Alpine Linux root filesystem
 

@@ -47,6 +47,74 @@ aux:
     syscall
     cmp $(end-message), %rax
     jne fail
+    # Exercise pipe ownership, status encoding and reaping independently
+    # of the optional BusyBox integration test.
+    sub $32, %rsp
+    mov %rsp, %rdi
+    mov $22, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    mov $57, %eax
+    syscall
+    test %rax, %rax
+    js fail
+    jz child
+    mov %rax, %r12
+    mov 4(%rsp), %edi
+    mov $3, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    mov (%rsp), %edi
+    lea 8(%rsp), %rsi
+    mov $1, %edx
+    xor %eax, %eax
+    syscall
+    cmp $1, %rax
+    jne fail
+    cmpb $76, 8(%rsp)
+    jne fail
+    xor %eax, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    mov $3, %eax
+    syscall
+    mov %r12, %rdi
+    lea 16(%rsp), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $61, %eax
+    syscall
+    cmp %r12, %rax
+    jne fail
+    cmpl $9472, 16(%rsp)  # 37 << 8
+    jne fail
+    mov $61, %eax
+    syscall
+    cmp $-10, %rax       # ECHILD
+    jne fail
+    jmp done
+child:
+    mov 4(%rsp), %edi
+    mov $1, %esi
+    mov $33, %eax
+    syscall
+    cmp $1, %rax
+    jne fail
+    mov $1, %edi
+    lea message(%rip), %rsi
+    mov $1, %edx
+    mov $1, %eax
+    syscall
+    cmp $1, %rax
+    jne fail
+    mov $37, %edi
+    mov $231, %eax
+    syscall
+    ud2
+done:
     mov $42, %edi
     mov $60, %eax
     syscall

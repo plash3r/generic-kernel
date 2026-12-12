@@ -1,8 +1,11 @@
 //! Linux x86-64 syscall numbers and negative errno values.
 use generic_uapi::*;
 
-fn errno(value: u64) -> u64 {
+pub(crate) fn errno(value: u64) -> u64 {
     let code: i64 = match value {
+        ECHILD => 10,
+        E2BIG => 7,
+        EBUSY => 16,
         ENOENT => 2,
         EMFILE => 24,
         ENOSYS => 38,
@@ -22,6 +25,9 @@ fn errno(value: u64) -> u64 {
 }
 
 pub enum Action {
+    Fork,
+    Exec,
+    Wait,
     Return(u64),
     ThreadExit(u64),
     Exit(u64),
@@ -31,7 +37,21 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
     use crate::process as proc;
     let [fd, buffer, count, flags, _, offset] = args;
     let result = |r: Result<u64, u64>| r.unwrap_or_else(errno);
-    Action::Return(match number {
+    let value = match number {
+        22 => result(pipe(fd)),
+        293 if buffer == 0 => result(pipe(fd)),
+        32 => result(proc::dup_fd(fd as u32 as u64)),
+        33 => result(proc::dup_to(fd as u32 as u64, buffer as u32 as u64)),
+        57 => return Action::Fork,
+        59 => match exec(fd, buffer, count) {
+            Ok(()) => return Action::Exec,
+            Err(e) => errno(e),
+        },
+        61 => match wait(fd as i32, buffer, count, flags) {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return Action::Wait,
+            Err(e) => errno(e),
+        },
         60 => return Action::ThreadExit(fd & 255),
         231 => return Action::Exit(fd & 255),
         1 => {
@@ -80,7 +100,12 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> Action {
         39 => crate::process::current_pid().unwrap_or((-3i64) as u64),
         186 => crate::process::current_tid().unwrap_or_else(errno),
         _ => (-38i64) as u64,
-    })
+    };
+    if value == errno(EAGAIN) && wait_key(number, fd).is_some() {
+        Action::Wait
+    } else {
+        Action::Return(value)
+    }
 }
 
 fn read(fd: u64, address: u64, count: u64) -> Result<u64, u64> {
@@ -169,4 +194,99 @@ fn signal_mask(how: u64, set: u64, old: u64, size: u64) -> Result<u64, u64> {
         crate::mm::copy_to_user(old, &previous.to_le_bytes(), 8).map_err(|_| EFAULT)?;
     }
     Ok(0)
+}
+
+pub(crate) fn wait_key(number: u64, fd: u64) -> Option<crate::sched::WaitKey> {
+    let op = match number {
+        0 => SYS_READ,
+        1 => SYS_WRITE,
+        61 => SYS_WAIT,
+        _ => return None,
+    };
+    crate::process::syscall_wait_key(op, fd as u32 as u64, WAIT_BLOCKING)
+}
+
+fn pipe(dest: u64) -> Result<u64, u64> {
+    crate::mm::validate_user_range(dest, 8, true).map_err(|_| EFAULT)?;
+    let [r, w] = crate::process::pipe(PIPE_BLOCKING)?;
+    let pair = r | (w << 32);
+    if crate::mm::copy_to_user(dest, &pair.to_le_bytes(), 8).is_err() {
+        let _ = crate::process::close_fd(r);
+        let _ = crate::process::close_fd(w);
+        return Err(EFAULT);
+    }
+    Ok(0)
+}
+
+fn wait(pid: i32, status: u64, options: u64, usage: u64) -> Result<Option<u64>, u64> {
+    use crate::{arch::user::Exit, process};
+    if pid == 0 || pid < -1 || options & !1 != 0 || usage != 0 {
+        return Err(EINVAL);
+    }
+    let parent = process::current_pid().map_err(|_| ECHILD)?;
+    let target = if pid == -1 { 0 } else { pid as u64 };
+    let Some((child, exit)) = process::wait_child(parent, target).map_err(|_| ECHILD)? else {
+        return Ok((options == 1).then_some(0));
+    };
+    let code = match exit {
+        Exit::Status(v) => ((v & 255) as u32) << 8,
+        Exit::Signal(v) => v as u32,
+        Exit::Fault(v) => v as u32,
+    };
+    if status != 0 {
+        crate::mm::copy_to_user(status, &code.to_le_bytes(), 4).map_err(|_| EFAULT)?;
+    }
+    process::reap(parent, child);
+    Ok(Some(child))
+}
+
+// Copy pointers and strings before queueing replacement of the current CR3.
+// Limit each vector to 64 entries and both vectors to one startup page.
+fn strings(array: u64, budget: &mut usize) -> Result<alloc::vec::Vec<u8>, u64> {
+    use crate::mm::copy_from_user;
+    let mut out = alloc::vec::Vec::new();
+    if array == 0 {
+        return Ok(out);
+    }
+    for index in 0..=64 {
+        let bytes = copy_from_user(array.checked_add(index * 8).ok_or(EFAULT)?, 8, 8)
+            .map_err(|_| EFAULT)?;
+        let mut ptr = u64::from_le_bytes(bytes[..].try_into().unwrap());
+        if ptr == 0 {
+            return Ok(out);
+        }
+        if index == 64 {
+            return Err(E2BIG);
+        }
+        *budget = budget.checked_sub(8).ok_or(E2BIG)?;
+        loop {
+            let count = (*budget).min(4096 - ptr as usize % 4096).min(256);
+            if count == 0 {
+                return Err(E2BIG);
+            }
+            let chunk = copy_from_user(ptr, count, 256).map_err(|_| EFAULT)?;
+            let end = chunk.iter().position(|&b| b == 0);
+            let len = end.map_or(count, |n| n + 1);
+            out.try_reserve(len).map_err(|_| ENOMEM)?;
+            out.extend_from_slice(&chunk[..len]);
+            *budget -= len;
+            if end.is_some() {
+                break;
+            }
+            ptr = ptr.checked_add(len as u64).ok_or(EFAULT)?;
+        }
+    }
+    Err(E2BIG)
+}
+
+fn exec(address: u64, args: u64, environment: u64) -> Result<(), u64> {
+    with_path(address, |path| {
+        let mut budget = 4096 - 256 - path.len();
+        let mut argv = strings(args, &mut budget)?;
+        argv.pop();
+        let env = strings(environment, &mut budget)?;
+        crate::process::queue_image(path.into(), Some((&argv, &env)))?;
+        Ok(0)
+    })
+    .map(|_| ())
 }

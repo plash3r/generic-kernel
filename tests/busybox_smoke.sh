@@ -19,7 +19,7 @@ python3 scripts/run.py --smoke | tee build/busybox.log
 python3 - <<'PY'
 from pathlib import Path
 lines = Path("build/busybox.log").read_bytes().splitlines()
-expected = [b"GENERIC BUSYBOX: echo", b"abcd", b"GENERIC BUSYBOX: shell /bin",
+expected = [b"GENERIC BUSYBOX: echo", b"abcd", b"GENERIC BUSYBOX: shell /bin", b"generic",
             b"GENERIC BUSYBOX: children reaped"]
 start = lines.index(expected[0])
 if lines[start:start + len(expected)] != expected:
