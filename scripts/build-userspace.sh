@@ -27,7 +27,12 @@ if [[ "$mode" == smoke ]]; then
     if [[ -n "${GENERIC_ZLIB_ELF:-}" ]]; then
       defines+=(-DTEST_ZLIB)
       libraries+=("$GENERIC_ZLIB_ELF")
-      binaries+=(--library libz.so.1 "$GENERIC_ZLIB_ELF")
+      if [[ -n "${GENERIC_LIBRARY_ROOT:-}" ]]; then
+        defines+=(-DTEST_ZLIB_LINK)
+        binaries+=(--overlay "$GENERIC_LIBRARY_ROOT")
+      else
+        binaries+=(--library libz.so.1 "$GENERIC_ZLIB_ELF")
+      fi
     fi
     "${CLANG:-clang}" -target x86_64-linux-musl "${defines[@]}" -fPIE -ffreestanding -fno-stack-protector \
       -c tests/userspace/musl.c -o "$out/musl.o"

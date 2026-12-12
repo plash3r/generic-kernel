@@ -170,7 +170,8 @@ space and privilege stack are single-CPU only.
 | fork | Copy-on-write address space, inherited descriptors and calling thread context |
 | execve | Absolute UTF-8 executable paths, ET_EXEC or dynamic PIE, single-threaded callers, up to 64 argv and 64 envp entries sharing one startup page |
 | wait4 | Positive PID or -1, blocking or WNOHANG, null rusage, exit and signal status |
-| stat, fstat (file descriptors backed by VFS nodes) | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
+| symlink, symlinkat, readlink, readlinkat | Absolute link paths only, relative or absolute UTF-8 targets, readlink returns bytes without a trailing NUL |
+| stat, lstat, fstat (file descriptors backed by VFS nodes) | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
 | brk, mmap, munmap | Generic heap, private anonymous and file-backed mappings including MAP_FIXED |
 | mprotect | VMA permissions and read-only sealing of eagerly mapped data pages for RELRO |
 | arch_prctl | ARCH_SET_FS and ARCH_GET_FS |

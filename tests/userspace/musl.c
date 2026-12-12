@@ -57,6 +57,39 @@ int main(int argc, char **argv, char **envp)
         return 3;
     if (close(descriptors[0]) || close(descriptors[1]))
         return 4;
+#ifdef TEST_ZLIB_LINK
+    extern char *getenv(const char *);
+    extern long readlink(const char *, char *, unsigned long);
+    extern int memcmp(const void *, const void *, unsigned long);
+    const char *path = getenv("GENERIC_ZLIB_ELF");
+    if (!path)
+        path = "/usr/lib/libz.so.1";
+    const char target[] = "libz.so.1.3.2";
+    char buf[sizeof(target)];
+    buf[sizeof(target)-1] = '!';
+    if (readlink(path, buf, sizeof(buf)) != sizeof(target)-1
+        || memcmp(buf, target, sizeof(target)-1) || buf[sizeof(target)-1] != '!'
+        || readlink(path, buf, 3) != 3 || memcmp(buf, "lib", 3))
+        return 11;
+    // Linux x86-64 stat has st_mode at offset 24. A self-link is
+    // inspectable via lstat but following it must terminate with ELOOP.
+    extern int lstat(const char *, void *);
+    extern int stat(const char *, void *);
+    extern int symlink(const char *, const char *);
+    unsigned int info[36] __attribute__((aligned(8)));
+    const char *loop = getenv("PROBE_LOOP");
+    if (!loop)
+        loop = "/tmp/probe-loop";
+    if (lstat(path, info) || (info[6] & 0170000) != 0120000
+        || stat(path, info) || (info[6] & 0170000) != 0100000
+        || symlink("probe-loop", loop) || lstat(loop, info)
+        || symlink("probe-loop", loop) != -1 || *__errno_location() != 17
+        || stat(loop, info) != -1 || *__errno_location() != 40)
+        return 13;
+    const char link_ok[] = "LINUX ABI: Alpine libz symlink verified\n";
+    if (write(1, link_ok, sizeof(link_ok)-1) != sizeof(link_ok)-1)
+        return 12;
+#endif
 #ifdef TEST_ZLIB
     extern unsigned long crc32(unsigned long, const unsigned char *, unsigned);
     const char verified[] = "LINUX ABI: Alpine libz CRC32 verified\n";

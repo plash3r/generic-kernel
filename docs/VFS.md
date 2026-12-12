@@ -20,7 +20,7 @@ The implementation is independent and intentionally much smaller.
 - inode metadata and directory entries;
 - the `FileSystem` backend trait;
 - mount table management;
-- longest-prefix mount routing;
+- component-by-component mount traversal and symbolic link expansion;
 - create, lookup, read, write, truncate, directory listing and remove.
 
 The root filesystem is mounted at `/`. Additional filesystem implementations
@@ -85,19 +85,23 @@ Examples:
     Hello Generic
     generic:/home/demo# stat hello.txt
 
+## Symbolic links
+
+RamFs and tmpfs store the UTF-8 target separately from the directory
+entry name. An absolute target restarts lookup at the namespace root.
+A relative target starts in the containing directory. The walker checks
+search permissions before processing each component, including `..`.
+It preserves the remaining suffix and follows at most 40 links.
+`read_link`, `nofollow` and removal operate on the last entry itself.
+A trailing slash requires a directory.
+
+GIR1 record type 4 contains the link target without a terminating NUL.
+The packer uses readlink and never traverses a directory symlink.
+The unpacker rejects entries nested under an earlier symbolic link.
+
 ## Current limits
 
-This VFS is an important namespace/storage abstraction, not persistent storage
-yet. Generic still needs:
-
-- an initramfs loader;
-- a block-device layer;
-- virtio-blk/AHCI/NVMe drivers;
-- at least one persistent filesystem backend;
-- permissions/UID/GID;
-- symlinks and hard links;
-- per-process file descriptor tables and open-file offsets;
-- page cache and writeback for scalable disk I/O.
-
-Those features can be added behind the current VFS interface instead of
-hard-coding them into the shell.
+Symbolic link creation is confined to the memory filesystems. Disk
+backends reject creation of this inode type. Hard links, a shared page
+cache and writeback remain open. See [storage](STORAGE.md) for the
+supported persistent filesystem operations.

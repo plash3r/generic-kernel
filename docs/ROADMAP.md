@@ -1,7 +1,7 @@
 # Generic OS roadmap
 
-**Next compatibility target** — resolve shared library symlinks in an
-imported Alpine filesystem, including relative targets and cycle limits.
+**Next compatibility target** — support Linux private futex wait and wake
+with a userspace test for blocking, value mismatch and wakeup.
 Generic runs dynamic BusyBox and a Linux test program linked against
 musl and the original zlib from Alpine minirootfs 3.22.8.
 Alpine is the first integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
@@ -96,9 +96,10 @@ Track failures by binary, ABI and missing behavior.
   Build with `bash scripts/build-alpine-iso.sh` and check with
   `python3 tests/alpine_iso.py`. Full rootfs boot remains open.
 - Private file mappings with offsets and MAP_FIXED work for Alpine zlib.
-  Run `bash tests/shared_library_smoke.sh`. The test stages the regular
-  file under its SONAME in /lib until VFS symlinks are available.
-- Extend coverage to symlinks, Linux futexes, permissions,
+  Run `bash tests/shared_library_smoke.sh`. The archive keeps the original
+  /usr/lib/libz.so.1 symlink and its relative target libz.so.1.3.2.
+  Generic checks traversal rights and limits a lookup to 40 links.
+- Extend coverage to Linux futexes, permissions,
   terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,
   TCP/IP and sockets. Configure DNS, certificates and time in userspace.
 - Import an Alpine rootfs into a test image with a separate Generic boot
