@@ -227,6 +227,7 @@ fn run_process(tid: u64) {
                 thread.fs_base = x86_64::VirtAddr::zero();
                 process.name = program.name;
                 process.entry = program.entry;
+                process.stack_top = program.stack_top;
                 process.cr3 = program.address_space.handle().root;
                 // The old CR3 is inactive after run_user returned to the scheduler.
                 process.address_space = Some(program.address_space);
@@ -294,7 +295,7 @@ fn finish_thread(pid: u64, tid: u64, exit: Exit, group: bool) {
 }
 
 fn spawn_program(parent: u64, path: &str, stack_pages: u64) -> Result<(u64, u64), u64> {
-    let pid = create_process(parent, path, stack_pages)?;
+    let pid = create_process(parent, path, stack_pages, false)?;
     schedule_process(pid)
 }
 
@@ -312,9 +313,13 @@ fn schedule_process(pid: u64) -> Result<(u64, u64), u64> {
     Err(EAGAIN)
 }
 
-pub fn spawn_child(path: &str) -> Result<u64, u64> {
+pub fn spawn_child(path: &str, flags: u64) -> Result<u64, u64> {
     let parent = current_pid().map_err(|_| EPERM)?;
-    spawn_program(parent, path, 16).map(|(pid, _)| pid)
+    if flags & !SPAWN_LINUX_X86_64 != 0 {
+        return Err(EINVAL);
+    }
+    let pid = create_process(parent, path, 16, flags == SPAWN_LINUX_X86_64)?;
+    schedule_process(pid).map(|(pid, _)| pid)
 }
 
 pub fn fork_current(context: &UserContext) -> Result<u64, u64> {
@@ -496,7 +501,8 @@ pub fn uapi_smoke_test() {
 
 #[cfg(feature = "smoke")]
 fn run_program(path: &str, stack_pages: u64) -> Result<Exit, &'static str> {
-    let pid = create_process(0, path, stack_pages).map_err(|_| "failed to create test process")?;
+    let pid =
+        create_process(0, path, stack_pages, false).map_err(|_| "failed to create test process")?;
     run_process(pid);
     let exit = child_exit(0, pid)?.ok_or("process did not exit")?;
     reap(0, pid);
@@ -504,15 +510,23 @@ fn run_program(path: &str, stack_pages: u64) -> Result<Exit, &'static str> {
 }
 
 struct Program {
+    stack_top: u64,
     name: String,
     entry: u64,
     address_space: crate::mm::UserAddressSpace,
 }
 
-fn prepare_program(name: String, stack_pages: u64, actor: Owner) -> Result<Program, u64> {
+fn prepare_program(
+    name: String,
+    stack_pages: u64,
+    actor: Owner,
+    linux: bool,
+) -> Result<Program, u64> {
     let bytes = crate::fs::read_executable(&name, actor).map_err(fs_error)?;
-    let (entry, address_space) = load_program(&bytes, stack_pages).map_err(|_| ENOENT)?;
+    let (entry, address_space, stack_top) =
+        load_program(&bytes, stack_pages, linux.then_some((&name, actor))).map_err(|_| ENOENT)?;
     Ok(Program {
+        stack_top,
         name,
         entry,
         address_space,
@@ -520,20 +534,35 @@ fn prepare_program(name: String, stack_pages: u64, actor: Owner) -> Result<Progr
 }
 
 pub fn validate_executable(bytes: &[u8]) -> Result<(), &'static str> {
-    load_program(bytes, 16).map(|_| ())
+    load_program(bytes, 16, None).map(|_| ())
 }
 
 fn load_program(
     bytes: &[u8],
     stack_pages: u64,
-) -> Result<(u64, crate::mm::UserAddressSpace), &'static str> {
+    linux: Option<(&str, Owner)>,
+) -> Result<(u64, crate::mm::UserAddressSpace, u64), &'static str> {
     let image = ElfImage::parse(bytes).map_err(|_| "invalid userspace ELF")?;
     let mut address_space = crate::mm::UserAddressSpace::new(kernel_space())?;
     load_image(&image, &mut address_space)?;
+    let mut stack_top = USER_STACK_TOP;
     for page in 1..=stack_pages {
+        if let (1, Some((name, owner))) = (page, linux) {
+            let mut initial = [0; 4096];
+            stack_top = crate::compat::linux::elf::stack(
+                &image,
+                bytes,
+                name,
+                owner,
+                USER_STACK_TOP,
+                &mut initial,
+            )?;
+            address_space.map_page(USER_STACK_TOP - PAGE_SIZE, true, false, &initial)?;
+            continue;
+        }
         address_space.map_page(USER_STACK_TOP - page * PAGE_SIZE, true, false, &[])?;
     }
-    Ok((image.entry(), address_space))
+    Ok((image.entry(), address_space, stack_top))
 }
 
 pub fn queue_exec(path: String) -> Result<(), u64> {
@@ -549,14 +578,14 @@ pub fn queue_exec(path: String) -> Result<(), u64> {
         }
         Ok(process.credentials.file_owner())
     })?;
-    let image = prepare_program(path, 16, actor)?;
+    let image = prepare_program(path, 16, actor, false)?;
     with_current(|process| {
         process.pending_image = Some(image);
         Ok(())
     })
 }
 
-fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, u64> {
+fn create_process(parent: u64, path: &str, stack_pages: u64, linux: bool) -> Result<u64, u64> {
     let credentials = {
         let processes = PROCESSES.lock();
         if processes.len() >= MAX_PROCESSES {
@@ -572,7 +601,12 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, u64>
                 .credentials
         }
     };
-    let program = prepare_program(String::from(path), stack_pages, credentials.file_owner())?;
+    let program = prepare_program(
+        String::from(path),
+        stack_pages,
+        credentials.file_owner(),
+        linux,
+    )?;
     let process_root = program.address_space.handle().root;
     let mut processes = PROCESSES.lock();
     processes.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -596,7 +630,7 @@ fn create_process(parent: u64, path: &str, stack_pages: u64) -> Result<u64, u64>
         entry: program.entry,
         cr3: process_root,
         address_space: Some(program.address_space),
-        stack_top: USER_STACK_TOP,
+        stack_top: program.stack_top,
         fds,
         credentials,
         exit: None,

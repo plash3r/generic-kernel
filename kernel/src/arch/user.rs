@@ -179,6 +179,38 @@ generic_timer_entry:
     jmp .Lgeneric_save_context
     .size generic_timer_entry, .-generic_timer_entry
 
+    // SYSCALL saves RIP and flags in RCX/R11 but leaves RSP in userspace.
+    // FMASK disables interrupts before touching the single-CPU scratch slot.
+    .global generic_linux_entry
+generic_linux_entry:
+    mov [rip + LINUX_USER_RSP], rsp
+    mov rsp, [rip + LINUX_KERNEL_RSP]
+    push qword ptr [rip + LINUX_SS]
+    push qword ptr [rip + LINUX_USER_RSP]
+    push r11
+    push qword ptr [rip + LINUX_CS]
+    push rcx
+    PUSH_USER_REGISTERS
+    mov rdi, [rsp + {rax_offset}]
+    mov rsi, [rsp + 72]
+    mov rdx, [rsp + 64]
+    mov rcx, [rsp + 88]
+    mov r8, [rsp + 120]
+    mov r9, [rsp + 144]
+    sub rsp, 512
+    fxsave64 [rsp]
+    call generic_linux_dispatch
+    fxrstor64 [rsp]
+    add rsp, 512
+    cmp rdx, 2
+    jne .Llinux_check_exit
+    mov byte ptr [rip + GENERIC_USER_EVENT], 7
+.Llinux_check_exit:
+    test rdx, rdx
+    jnz .Lgeneric_return_to_kernel
+    mov [rsp + {rax_offset}], rax
+    jmp .Lgeneric_restore_user_registers
+
     .global generic_int80_entry
     .type generic_int80_entry,@function
 generic_int80_entry:
@@ -294,6 +326,7 @@ unsafe extern "C" {
     fn generic_enter_user(context: *mut UserContext) -> u64;
     fn generic_timer_entry();
     fn generic_int80_entry();
+    fn generic_linux_entry();
     fn generic_abort_user(status: u64) -> !;
 }
 
@@ -496,5 +529,71 @@ extern "C" fn generic_syscall_dispatch(
         Outcome::Fork => FORK_SENTINEL as u64,
         Outcome::SignalReturn => SIGRETURN_SENTINEL as u64,
         Outcome::Wait => WAIT_SENTINEL as u64,
+    }
+}
+
+#[no_mangle]
+static mut LINUX_USER_RSP: u64 = 0;
+#[no_mangle]
+static mut LINUX_KERNEL_RSP: u64 = 0;
+#[no_mangle]
+static mut LINUX_CS: u64 = 0;
+#[no_mangle]
+static mut LINUX_SS: u64 = 0;
+
+pub(super) fn init_syscall(stack: VirtAddr, kernel_cs: u16, cs: u16, ss: u16) {
+    use x86_64::registers::{
+        model_specific::{Efer, EferFlags, LStar, SFMask, Star},
+        rflags::RFlags,
+    };
+    // SAFETY: bootstrap CPU, interrupts disabled. Kernel SS immediately follows
+    // kernel CS in the GDT. Return uses IRETQ with explicit ring-3 selectors.
+    unsafe {
+        LINUX_KERNEL_RSP = stack.as_u64();
+        LINUX_CS = cs.into();
+        LINUX_SS = ss.into();
+        Star::write_raw(0, kernel_cs);
+        LStar::write(VirtAddr::new(generic_linux_entry as usize as u64));
+        SFMask::write(
+            RFlags::INTERRUPT_FLAG
+                | RFlags::DIRECTION_FLAG
+                | RFlags::TRAP_FLAG
+                | RFlags::ALIGNMENT_CHECK
+                | RFlags::NESTED_TASK,
+        );
+        Efer::update(|flags| flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS));
+    }
+}
+
+// Separate result and control registers so negative errno values never
+// collide with the native interrupt gate's scheduler sentinels.
+#[repr(C)]
+struct LinuxResult {
+    value: u64,
+    exit: u64,
+}
+#[no_mangle]
+extern "C" fn generic_linux_dispatch(
+    number: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    rip: u64,
+    rsp: u64,
+) -> LinuxResult {
+    LAST_CPL.store(3, Ordering::SeqCst);
+    use crate::compat::linux::syscall::{dispatch, Action};
+    // IRETQ faults in ring 0 on a noncanonical return frame.
+    if (rip | rsp) >> 47 != 0 {
+        LAST_FAULT.store(Fault::MemoryAccess as u8, Ordering::SeqCst);
+        return LinuxResult {
+            value: 139,
+            exit: 1,
+        };
+    }
+    match dispatch(number, a, b, c) {
+        Action::Exit(value) => LinuxResult { value, exit: 1 },
+        Action::ThreadExit(value) => LinuxResult { value, exit: 2 },
+        Action::Return(value) => LinuxResult { value, exit: 0 },
     }
 }

@@ -17,6 +17,9 @@ if [[ "$mode" == smoke ]]; then
     -mno-red-zone -c tests/userspace/init.S -o "$out/init.o"
   "${LLD:-ld.lld}" -m elf_x86_64 -T tests/userspace/user.ld -o "$out/init" "$out/init.o"
   binaries+=(--init "$out/init")
+  "${CLANG:-clang}" -target x86_64-linux-gnu -c tests/userspace/linux.S -o "$out/linux.o"
+  "${LLD:-ld.lld}" -m elf_x86_64 -static -o "$out/linux-probe" "$out/linux.o"
+  binaries+=(--binary linux-probe "$out/linux-probe")
   for fault in illegal divide page; do
     "${CLANG:-clang}" -target x86_64-unknown-none -mno-red-zone -D"FAULT_${fault}" \
       -c tests/userspace/fault.S -o "$out/fault-$fault.o"

@@ -10,6 +10,7 @@ pub const SYS_DISPLAY_PRESENT: u64 = 4;
 pub const SYS_INPUT_POLL: u64 = 5;
 pub const SYS_READ: u64 = 6;
 pub const SYS_SPAWN: u64 = 7;
+pub const SPAWN_LINUX_X86_64: u64 = 1;
 pub const SYS_WAIT: u64 = 8;
 pub const SYS_PAUSE: u64 = 9;
 

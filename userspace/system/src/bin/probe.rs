@@ -24,6 +24,17 @@ static SIGNAL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 extern "C" fn generic_main() -> ! {
+    let result: u64;
+    // SAFETY: unknown syscall takes no arguments. SYSCALL clobbers RCX and R11.
+    unsafe {
+        asm!("syscall", inlateout("rax") u64::MAX => result, out("rcx") _, out("r11") _);
+    }
+    assert_eq!(result, (-38i64) as u64);
+    assert_eq!(path_call(SYS_SPAWN, b"/bin/linux-probe", 2), EINVAL);
+    let child = path_call(SYS_SPAWN, b"/bin/linux-probe", SPAWN_LINUX_X86_64);
+    assert!(!is_error(child));
+    assert_eq!(wait_status(child), 42);
+    print(b"GENERIC UAPI: Linux child reaped\n");
     let path = b"/tmp/uapi-probe";
     let fd = path_call(SYS_OPEN, path, OPEN_CREATE | OPEN_READ | OPEN_WRITE);
     assert!(!is_error(fd));

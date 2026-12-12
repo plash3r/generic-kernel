@@ -153,7 +153,7 @@ fn dispatch_value(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
             }
         }
         SYS_SPAWN => match user_path(arg0, arg1) {
-            Ok(path) => crate::process::spawn_child(&path).unwrap_or_else(|error| error),
+            Ok(path) => crate::process::spawn_child(&path, arg2).unwrap_or_else(|error| error),
             Err(error) => error,
         },
         SYS_WAIT => {

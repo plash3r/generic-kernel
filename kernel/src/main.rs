@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod arch;
+mod compat;
 mod drivers;
 #[cfg(not(feature = "smoke"))]
 mod emergency;

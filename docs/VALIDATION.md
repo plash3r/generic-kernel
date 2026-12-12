@@ -30,3 +30,30 @@ SHA-256 образов и обычного ELF находятся в build/SHA25
 Обычный и smoke-образы повторно собраны после переименования; журнал:
 `evidence/rename-build.txt`. Исходный `evidence/build.txt` оставлен как исторический
 журнал: в нём встречается прежнее рабочее имя Iron.
+
+## 2026-12-12 — статический Linux ELF x86_64
+
+Тестовая программа `tests/userspace/linux.S` собирается без libc и заголовков
+Generic. Clang и LLD 19.1.7 дали SHA-256
+`39512793534b6714febae8ef78153104b3dfe2f1ddd505401fb050bb0a6deb8e`.
+QEMU 10.0.13, qemu64, 256 МиБ, один процессор.
+
+```bash
+bash scripts/build.sh smoke
+status=0
+build/userspace/smoke/linux-probe || status=$?
+test "$status" = 42
+sha256sum build/userspace/smoke/linux-probe
+python3 scripts/run.py --smoke
+bash scripts/build-iso.sh smoke
+python3 scripts/run.py --smoke --iso
+python3 scripts/run.py --smoke --iso --bios
+GENERIC_GUI=off bash scripts/build.sh normal
+python3 scripts/run.py --shell-smoke
+```
+
+На Linux и в Generic программа проверила выравнивание стека, argv,
+AT_PAGESZ, совпадение PID и TID основного потока, EBADF и длину записи.
+Она вывела `LINUX ABI: static ELF write verified` и завершилась с кодом 42.
+Родитель в Generic проверил статус через SYS_WAIT и отдельно проверил
+ENOSYS. На хосте неизвестный вызов с номером −1 вернул EPERM.

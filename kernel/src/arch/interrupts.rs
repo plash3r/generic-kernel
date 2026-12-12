@@ -112,6 +112,9 @@ pub fn init() {
     }
     IDT.load();
     user::init_context_state();
+    let (cs, ss) = user_selectors();
+    let stack = TSS.privilege_stack_table[0];
+    user::init_syscall(stack, GDT.1 .0, cs, ss);
 }
 
 pub fn user_selectors() -> (u16, u16) {

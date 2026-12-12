@@ -29,7 +29,7 @@ subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
    and optional Generic GUI. The native ABI has image replacement, dynamic
    descriptors, UID/GID, pipes, termination signals, anonymous VMA memory and fork/COW.
    Private file-backed and anonymous shared mappings are in place. Remaining:
-   synchronous fault handlers, named IPC endpoints and Linux ELF/ABI integration.
+   synchronous fault handlers, named IPC endpoints and wider Linux ABI coverage.
 6. Recontrol userspace runtime: no_std Generic runtime, stable syscall ABI,
    process exit, byte/string output, allocation and panic path.
 7. Storage — GenericFS v2 stores inode ownership and access modes and can mount
@@ -76,10 +76,11 @@ Track failures by binary, ABI and missing behavior.
 
 ### 1. Linux ELF and BusyBox
 
-- Implement Linux x86_64 ELF loading, initial stack, auxiliary vector, syscall
-  dispatch, errno and structure conversions under `kernel/src/compat/linux`.
-  Preserve native process, memory and VFS interfaces.
-- Start with a static write/exit program. Add descriptors, pipes, process
+- In progress. A static Linux x86_64 ET_EXEC probe runs with a minimal
+  startup stack, auxiliary vector and five syscall handlers. See
+  [userspace ABI](USERSPACE.md#linux-x86-64-preview) for limits.
+- Next, pin a static BusyBox build, trace its startup on Linux and add
+  arguments, environment, errno and structure conversions, descriptors, pipes, process
   creation, exec, wait, signal delivery and memory operations as exercised
   by pinned upstream binaries.
 - **Pass** when an unmodified static Linux BusyBox runs

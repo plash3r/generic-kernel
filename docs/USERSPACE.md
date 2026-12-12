@@ -130,3 +130,21 @@ work. The tmpfs root stays owned by UID 0 with mode `0755`.
 UID/GID changes from root are supported, and device controls remain restricted.
 Synchronous fault handlers, a Linux stack/ELF personality and extended CPU
 state remain future work.
+
+## Linux x86-64 preview
+
+Pass `SPAWN_LINUX_X86_64` as the third argument of native `SYS_SPAWN`
+to request a Linux startup stack. Zero selects the existing Generic stack.
+Static x86-64 ET_EXEC images must map their program headers in a readable
+load segment. The loader rejects PT_INTERP and PT_DYNAMIC on this path.
+It passes the path as argv[0], an empty environment and a partial auxiliary
+vector with program header, page size, entry, identity and executable name
+information. Additional arguments, AT_RANDOM, libc startup and dynamic
+linking remain open.
+
+The instruction selects the interface for every process. Native int 0x80
+retains Generic numbering. SYSCALL accepts Linux write (1), getpid (39),
+exit (60), gettid (186) and exit_group (231). Unknown calls return -ENOSYS.
+Writes can return a short count at 4096 bytes. Native descriptors and access
+checks apply. The stack flag confers no privileges. The entry scratch space
+and privilege stack are single-CPU only and must become per-CPU before SMP.
