@@ -141,8 +141,12 @@ PT_INTERP path with the caller's execute permissions and loads its ET_DYN
 interpreter. The stack supplies AT_PHDR and AT_ENTRY for the application
 and AT_BASE for the interpreter. The interpreter applies relocations in
 userspace. PIE and interpreter bases are fixed, so ASLR remains open.
-Nested interpreters, static PIE and general shared-object mappings remain
-open. The musl test depends only on the libc already mapped as interpreter.
+Nested interpreters and static PIE remain open. The additional shared
+library test loads Alpine libz.so.1 via musl. File offsets must be page
+aligned. Private mappings retain the file after close and use the size
+at mapping time. The last partial page is zero filled. Access beyond it
+faults without Linux SIGBUS delivery. Fixed replacements are restricted
+to the Generic mmap arena and retain the W^X policy.
 For Linux launches the length-delimited UTF-8 input contains an absolute
 executable path followed by optional NUL-separated arguments (1024 bytes
 total). The path becomes argv[0]. A trailing separator adds an empty argument.
@@ -158,14 +162,16 @@ space and privilege stack are single-CPU only.
 
 | Linux calls | Current scope |
 |---|---|
-| read, write, close | Native descriptors, up to 4096 bytes per transfer |
-| open, openat | Existing absolute UTF-8 paths, access mode and O_LARGEFILE |
+| read, write, writev, close | Native descriptors, up to 4096 bytes per transfer |
+| open, openat | Existing absolute UTF-8 paths, access mode, O_LARGEFILE and O_CLOEXEC |
+| fcntl | F_GETFD and F_SETFD for FD_CLOEXEC |
+| uname | Generic identity in x86-64 utsname layout |
 | pipe, pipe2, dup, dup2 | Blocking anonymous pipes, zero pipe2 flags, up to 256 descriptor slots |
 | fork | Copy-on-write address space, inherited descriptors and calling thread context |
 | execve | Absolute UTF-8 executable paths, ET_EXEC or dynamic PIE, single-threaded callers, up to 64 argv and 64 envp entries sharing one startup page |
 | wait4 | Positive PID or -1, blocking or WNOHANG, null rusage, exit and signal status |
-| stat | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
-| brk, mmap, munmap | Generic heap and private anonymous mappings, no MAP_FIXED |
+| stat, fstat (file descriptors backed by VFS nodes) | x86-64 layout, basic VFS metadata, one link assumed, no device, timestamp or allocation accounting |
+| brk, mmap, munmap | Generic heap, private anonymous and file-backed mappings including MAP_FIXED |
 | mprotect | VMA permissions and read-only sealing of eagerly mapped data pages for RELRO |
 | arch_prctl | ARCH_SET_FS and ARCH_GET_FS |
 | getpid, gettid, exit, exit_group | Native process and thread lifecycle |

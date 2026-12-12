@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--gui", type=Path)
     parser.add_argument("--alpine-release", type=Path)
     parser.add_argument("--musl-interpreter", type=Path)
+    parser.add_argument("--library", nargs=2, action="append", default=[], metavar=("SONAME", "ELF"))
     parser.add_argument("--binary", nargs=2, action="append", default=[], metavar=("NAME", "ELF"))
     args = parser.parse_args()
 
@@ -39,9 +40,13 @@ def main():
     if args.alpine_release is not None:
         entries.append(("etc/alpine-release", 1, args.alpine_release.read_bytes()))
 
+    if (args.musl_interpreter or args.library) and not any(name == "lib" for name, _, _ in entries):
+        entries.append(("lib", 2, b""))
+    for name, source in args.library:
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise ValueError(f"invalid library name: {name}")
+        entries.append((f"lib/{name}", 1, Path(source).read_bytes()))
     if args.musl_interpreter is not None:
-        if not any(name == "lib" for name, _, _ in entries):
-            entries.append(("lib", 2, b""))
         entries.append(("lib/ld-musl-x86_64.so.1", 3, args.musl_interpreter.read_bytes()))
 
     for name, source in args.binary:

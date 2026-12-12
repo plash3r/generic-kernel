@@ -22,10 +22,17 @@ if [[ "$mode" == smoke ]]; then
   binaries+=(--binary linux-probe "$out/linux-probe")
   if [[ -n "${GENERIC_MUSL_ELF:-}" ]]; then
     "${CLANG:-clang}" -target x86_64-linux-musl -c tests/userspace/musl.S -o "$out/musl-crt.o"
-    "${CLANG:-clang}" -target x86_64-linux-musl -fPIE -ffreestanding -fno-stack-protector \
+    defines=()
+    libraries=()
+    if [[ -n "${GENERIC_ZLIB_ELF:-}" ]]; then
+      defines+=(-DTEST_ZLIB)
+      libraries+=("$GENERIC_ZLIB_ELF")
+      binaries+=(--library libz.so.1 "$GENERIC_ZLIB_ELF")
+    fi
+    "${CLANG:-clang}" -target x86_64-linux-musl "${defines[@]}" -fPIE -ffreestanding -fno-stack-protector \
       -c tests/userspace/musl.c -o "$out/musl.o"
     "${LLD:-ld.lld}" -pie --dynamic-linker /lib/ld-musl-x86_64.so.1 \
-      -o "$out/musl-probe" "$out/musl-crt.o" "$out/musl.o" "$GENERIC_MUSL_ELF"
+      -o "$out/musl-probe" "$out/musl-crt.o" "$out/musl.o" "${libraries[@]}" "$GENERIC_MUSL_ELF"
     binaries+=(--binary musl-probe "$out/musl-probe" --musl-interpreter "$GENERIC_MUSL_ELF")
   fi
   if [[ -n "${GENERIC_BUSYBOX_ELF:-}" ]]; then

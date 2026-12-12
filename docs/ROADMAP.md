@@ -1,8 +1,9 @@
 # Generic OS roadmap
 
-**Next compatibility target** — run a dynamically linked Linux program
-that needs a shared library in addition to musl. Generic now runs the
-unmodified dynamic BusyBox and musl from Alpine minirootfs 3.22.8.
+**Next compatibility target** — resolve shared library symlinks in an
+imported Alpine filesystem, including relative targets and cycle limits.
+Generic runs dynamic BusyBox and a Linux test program linked against
+musl and the original zlib from Alpine minirootfs 3.22.8.
 Alpine is the first integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
 subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
 
@@ -94,8 +95,10 @@ Track failures by binary, ABI and missing behavior.
   only BusyBox, musl and /etc/alpine-release. Generic init remains PID 1.
   Build with `bash scripts/build-alpine-iso.sh` and check with
   `python3 tests/alpine_iso.py`. Full rootfs boot remains open.
-- Extend file-backed mappings for shared objects, then cover futexes,
-  symlinks, permissions,
+- Private file mappings with offsets and MAP_FIXED work for Alpine zlib.
+  Run `bash tests/shared_library_smoke.sh`. The test stages the regular
+  file under its SONAME in /lib until VFS symlinks are available.
+- Extend coverage to symlinks, Linux futexes, permissions,
   terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,
   TCP/IP and sockets. Configure DNS, certificates and time in userspace.
 - Import an Alpine rootfs into a test image with a separate Generic boot

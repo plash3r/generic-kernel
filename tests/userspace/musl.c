@@ -7,6 +7,28 @@ extern long read(int, void *, unsigned long);
 
 extern long write(int, const void *, unsigned long);
 
+extern int fcntl(int, int, ...);
+extern int dup(int);
+extern void *mmap(void *, unsigned long, int, int, int, long);
+extern int munmap(void *, unsigned long);
+
+static int check_mapping(void)
+{
+    enum { RW = 3, PRIVATE_ANON = 0x22, FIXED = 0x10 };
+    unsigned char *p = mmap(0, 8192, RW, PRIVATE_ANON, -1, 0);
+    if (p == (void *) -1)
+        return 0;
+    p[0] = 11;
+    p[4096] = 22;
+    if (mmap(p+1, 4096, RW, PRIVATE_ANON | FIXED, -1, 0) != (void *) -1
+        || p[0] != 11 || p[4096] != 22)
+        return 0;
+    if (mmap(p, 4096, RW, PRIVATE_ANON | FIXED, -1, 0) != p
+        || p[0] != 0 || p[4096] != 22)
+        return 0;
+    return munmap(p, 8192) == 0;
+}
+
 static const char marker = 'M';
 static const char *const relocated_marker __attribute__((used)) = &marker;
 
@@ -19,6 +41,15 @@ int main(int argc, char **argv, char **envp)
     char received;
     if (pipe(descriptors) || write(descriptors[1], &marker, 1) != 1)
         return 2;
+    enum { GETFD = 1, SETFD = 2, CLOEXEC = 1 };
+    if (fcntl(descriptors[0], SETFD, CLOEXEC) != 0)
+        return 8;
+    int copy = dup(descriptors[0]);
+    if (copy < 0 || fcntl(copy, GETFD) != 0
+        || fcntl(descriptors[0], GETFD) != CLOEXEC || close(copy))
+        return 9;
+    if (!check_mapping())
+        return 10;
     // The dynamic linker has relocated this pointer and sealed its page.
     if (read(descriptors[0], (void *) &relocated_marker, 1) != -1
         || *__errno_location() != 14
@@ -26,6 +57,14 @@ int main(int argc, char **argv, char **envp)
         return 3;
     if (close(descriptors[0]) || close(descriptors[1]))
         return 4;
+#ifdef TEST_ZLIB
+    extern unsigned long crc32(unsigned long, const unsigned char *, unsigned);
+    const char verified[] = "LINUX ABI: Alpine libz CRC32 verified\n";
+    if (crc32(0, (const unsigned char *) "123456789", 9) != 0xcbf43926UL)
+        return 6;
+    if (write(1, verified, sizeof(verified)-1) != sizeof(verified)-1)
+        return 7;
+#endif
     return write(1, message, sizeof(message) - 1) == sizeof(message) - 1 ? 43 : 5;
 }
 
