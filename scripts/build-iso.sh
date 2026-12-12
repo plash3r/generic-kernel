@@ -17,6 +17,9 @@ for tool in nasm xorriso; do
   fi
 done
 
+if [[ -n "${GENERIC_ALPINE_ROOT:-}" && "$stem" == generic ]]; then
+  stem=generic-alpine
+fi
 kernel="$(bash scripts/build-kernel.sh "$mode")"
 ramdisk="$(bash scripts/build-userspace.sh "$mode")"
 uefi="build/${stem}-uefi.img"

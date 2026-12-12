@@ -1,9 +1,9 @@
 # Generic OS roadmap
 
-**Next compatibility target** — load an unmodified dynamically linked
-Alpine program from an imported root filesystem. A musl-linked Linux
-x86_64 test program already runs through PT_INTERP. Alpine is the first
-integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
+**Next compatibility target** — run a dynamically linked Linux program
+that needs a shared library in addition to musl. Generic now runs the
+unmodified dynamic BusyBox and musl from Alpine minirootfs 3.22.8.
+Alpine is the first integration target. Full ext4, SMP and native x128 are independent milestones. The numbered areas below track
 subsystems. The [Acinity milestones](#acinity-milestones) define delivery order.
 
 ## Kernel workstreams
@@ -90,6 +90,10 @@ Track failures by binary, ABI and missing behavior.
 
 - PT_INTERP, musl startup, TLS and read-only RELRO work for the dynamic
   test program. Reproduce with `bash tests/musl_smoke.sh`.
+- Dynamic BusyBox runs in the Generic console ISO. The initramfs imports
+  only BusyBox, musl and /etc/alpine-release. Generic init remains PID 1.
+  Build with `bash scripts/build-alpine-iso.sh` and check with
+  `python3 tests/alpine_iso.py`. Full rootfs boot remains open.
 - Extend file-backed mappings for shared objects, then cover futexes,
   symlinks, permissions,
   terminals and Linux views of procfs, sysfs and devfs. Bring up virtio-net,

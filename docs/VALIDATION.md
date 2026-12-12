@@ -101,3 +101,27 @@ TLS через `errno` и получает EFAULT, когда `read` пытае�
 SYS_WAIT. Лог сохраняется в `build/musl.log`. SHA-256 тестового PIE,
 собранного Clang и LLD 19.1.7 —
 `0e9105cae2daab7f6b542f0d5d3631856dec2d66e65d4d47c442efc0b8f759ee`.
+
+## Динамический BusyBox из Alpine 3.22.8 на Generic x86_64
+
+`bash scripts/build-alpine-iso.sh` проверяет SHA-256 minirootfs и собирает
+`build/generic-alpine.iso`. Для сборки без загрузки архива задайте
+`ALPINE_MINIROOTFS=/путь/к/alpine-minirootfs-3.22.8-x86_64.tar.gz`.
+В initramfs попадают оригинальные /bin/busybox, /lib/ld-musl-x86_64.so.1
+и /etc/alpine-release. Загрузку и запуск оболочки выполняет Generic init.
+Полный корень Alpine, OpenRC и apk в образ не входят.
+
+- QEMU q35, TCG, 1 CPU, 256 МиБ, BIOS и UEFI — загрузка ISO прошла.
+  В обоих режимах ввод `busybox uname` с PS/2 вернул `Generic`.
+- `python3 tests/alpine_iso.py` проверяет вывод через COM1. По умолчанию
+  используется BIOS. Для UEFI задайте OVMF_CODE и OVMF_VARS.
+- Для ручной проверки выполните
+  `qemu-system-x86_64 -machine q35 -m 256M -smp 1 -boot d -cdrom build/generic-alpine.iso`.
+  После стартовых команд введите `busybox uname -srm` или
+  `ash echo generic | busybox cat`. Команда ash передаёт строку в
+  BusyBox sh -c. Приглашение принадлежит оболочке Generic.
+- BusyBox 1.37.0 вывел имя ядра через uname и writev, прочитал
+  /proc/version и /proc/self/status, выполнил конвейер. writev допускает
+  короткую запись до 4096 байт за вызов.
+- Пройдены 55 тестов kernel-core, проверка форматирования, статический
+  BusyBox и перезапуск штатной оболочки через PID 1.

@@ -26,4 +26,5 @@ test = false
 bench = false
 
 [features]
+alpine-demo = []
 smoke = []

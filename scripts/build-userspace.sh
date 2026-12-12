@@ -51,11 +51,19 @@ if [[ "$mode" == smoke ]]; then
   binaries+=(--binary uapi-probe "$user_target/x86_64-unknown-none/release/generic-uapi-probe")
 else
   user_target="$out/target"
+  features=()
+  if [[ -n "${GENERIC_ALPINE_ROOT:-}" && "$mode" == release ]]; then
+    features=(--features alpine-demo)
+  fi
   cargo build --locked -p generic-system --target x86_64-unknown-none \
-    --target-dir "$user_target" --release >&2
+    --target-dir "$user_target" --release "${features[@]}" >&2
   user_elf="$user_target/x86_64-unknown-none/release"
   binaries+=(--init "$user_elf/generic-init" --binary sh "$user_elf/generic-shell")
-  if [[ "${GENERIC_GUI:-auto}" != off ]]; then
+  if [[ -n "${GENERIC_ALPINE_ROOT:-}" && "$mode" == release ]]; then
+    binaries+=(--binary busybox "$GENERIC_ALPINE_ROOT/bin/busybox"
+               --musl-interpreter "$GENERIC_ALPINE_ROOT/lib/ld-musl-x86_64.so.1"
+               --alpine-release "$GENERIC_ALPINE_ROOT/etc/alpine-release")
+  elif [[ "${GENERIC_GUI:-auto}" != off ]]; then
     gui="${GENERIC_GUI_ELF:-}"
     if [[ -z "$gui" && ( -n "${GENERIC_GUI_ROOT:-}" || -f ../generic-gui/Cargo.toml || -f .deps/generic-gui/Cargo.toml ) ]]; then
       gui="$(bash scripts/gui.sh)"

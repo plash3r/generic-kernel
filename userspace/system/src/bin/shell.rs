@@ -13,6 +13,23 @@ extern "C" fn generic_main() -> ! {
     let mut cwd = [0; PATH_CAPACITY];
     cwd[0] = b'/';
     let mut cwd_len = 1;
+    #[cfg(feature = "alpine-demo")]
+    {
+        for command in [
+            "busybox pwd --help",
+            "busybox uname -srm",
+            "busybox cat /proc/version",
+            "busybox cat /etc/alpine-release",
+            "busybox cat /proc/self/status",
+            "ash echo generic | busybox cat",
+        ] {
+            print(b"\r\ngeneric:/# ");
+            print(command.as_bytes());
+            print(b"\r\n");
+            execute(command, &mut cwd, &mut cwd_len);
+        }
+        print(b"\r\nUse busybox <applet> or ash <command> to run Linux programs.\r\n");
+    }
     let mut line = [0; 512];
     loop {
         print(b"generic:");
@@ -63,7 +80,8 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
     let args = args.trim_start();
     match command {
         "" => return,
-        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append stat chmod chown exec reboot halt exit\r\n"),
+        "help" => print(b"help echo clear uname version whoami cd pwd ls cat mkdir touch rm write append stat chmod chown exec busybox ash reboot halt exit\r\n"),
+        "busybox" | "ash" => linux_command(command, args),
         "echo" => {
             print(args.as_bytes());
             print(b"\r\n");
@@ -146,6 +164,49 @@ fn execute(line: &str, cwd: &mut [u8; PATH_CAPACITY], cwd_len: &mut usize) {
             }
         }
         _ => print(b"generic: unknown command\r\n"),
+    }
+}
+
+fn linux_command(command: &str, args: &str) {
+    let mut buffer = [0; PATH_CAPACITY];
+    let executable = b"/bin/busybox";
+    let mut len = executable.len();
+    buffer[..len].copy_from_slice(executable);
+    let shell_args = ["sh", "-c", args];
+    let mut words = args.split_ascii_whitespace();
+    let mut shell_words = shell_args.into_iter();
+    let arguments: &mut dyn Iterator<Item = &str> = if command == "ash" {
+        &mut shell_words
+    } else {
+        &mut words
+    };
+    for word in arguments {
+        let end = len + 1 + word.len();
+        if end > buffer.len() {
+            print(b"generic: arguments too long\r\n");
+            return;
+        }
+        buffer[len + 1..end].copy_from_slice(word.as_bytes());
+        len = end;
+    }
+    let child = path_call(SYS_SPAWN, &buffer[..len], SPAWN_LINUX_X86_64);
+    if is_error(child) {
+        report(child);
+        return;
+    }
+    let mut status = 0u64;
+    let waited = call(
+        SYS_WAIT,
+        child,
+        &mut status as *mut u64 as u64,
+        WAIT_BLOCKING,
+    );
+    if waited != child {
+        report(waited);
+    } else if status != 0 {
+        print(b"generic: exit status ");
+        print_decimal(status);
+        print(b"\r\n");
     }
 }
 
