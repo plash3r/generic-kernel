@@ -14,8 +14,8 @@ for size in 1024 2048 4096; do
     debugfs -w -R "write $work/old /EXT2-FIXTURE" "$volume"
     debugfs -w -R "write $work/host \"/Linux indirect data.bin\"" "$volume"
     block=$(debugfs -R 'bmap /EXT2-FIXTURE 0' "$volume")
-    truncate -s "$size" "$work/marker"
-    printf 'journal_open\njournal_write -b %s %s/marker\njournal_close\n' "$block" "$work" | debugfs -w "$volume"
+    truncate -s "$size" "$work/marker" "$work/old"
+    printf 'journal_open\njournal_write -b %s %s/old\njournal_write -b %s %s/marker\njournal_close\n' "$block" "$work" "$block" "$work" | debugfs -w "$volume"
     dumpe2fs -h "$volume" | grep 'needs_recovery'
     python3 scripts/run.py --smoke --storage-image "$volume" --expect-storage ext4-write
     sha256sum "$volume" > "$work/hash"

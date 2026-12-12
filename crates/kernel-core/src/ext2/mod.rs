@@ -789,6 +789,52 @@ mod tests {
     }
 
     #[test]
+    fn journal_chain_wraps_and_discards_only_uncommitted_tail() {
+        for tail in [0u32, 2, 5] {
+            let disk = journal_image();
+            let before = {
+                let mut sectors = disk.sectors.lock().unwrap();
+                set32(&mut sectors[2], 96, 0x46);
+                sectors[130][24..28].copy_from_slice(&u32::MAX.to_be_bytes());
+                sectors[130][28..32].copy_from_slice(&1023u32.to_be_bytes());
+                // Two descriptors before the first commit, then a second
+                // transaction. Both the ring and transaction number wrap.
+                for (pos, kind, seq) in [
+                    (1023, 1, u32::MAX),
+                    (2, 1, u32::MAX),
+                    (4, 2, u32::MAX),
+                    (5, 1, 0),
+                    (7, tail, 0),
+                ] {
+                    if kind == 0 {
+                        continue;
+                    }
+                    let header = &mut sectors[130 + 2 * pos];
+                    for (i, word) in [0xc03b3998, kind, seq, 9, 8].into_iter().enumerate() {
+                        header[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+                    }
+                }
+                for pos in [1, 3, 6] {
+                    let mut data = sectors[18];
+                    data[100] = pos as u8;
+                    sectors[130 + 2 * pos] = data;
+                }
+                sectors.clone()
+            };
+            let result = Ext2::mount(Box::new(disk.clone()));
+            let after = disk.sectors.lock().unwrap();
+            if tail == 5 {
+                assert!(matches!(result, Err(VfsError::Unsupported)));
+                assert_eq!(*after, before);
+            } else {
+                result.unwrap();
+                assert_eq!(after[18][100], if tail == 2 { 6 } else { 3 });
+                assert_eq!(&after[130][24..28], &1u32.to_be_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn journal_rejects_self_overwrite_before_checkpoint() {
         let disk = journal_image();
         let mut vfs = Vfs::new(Box::new(Ext2::mount(Box::new(disk.clone())).unwrap()));

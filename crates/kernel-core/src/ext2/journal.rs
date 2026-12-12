@@ -76,7 +76,7 @@ impl Ext2 {
         {
             return Err(VfsError::Unsupported);
         }
-        let journal = Journal {
+        let mut journal = Journal {
             base,
             blocks,
             sequence: get(&header, 24),
@@ -91,7 +91,7 @@ impl Ext2 {
             return Err(BAD);
         }
         if start != 0 {
-            self.replay(journal, start, sb)?;
+            self.replay(&mut journal, start, sb)?;
         }
         if self.journal_range()? != (base, blocks) {
             return Err(BAD);
@@ -135,42 +135,85 @@ impl Ext2 {
         Ok((base, run.len))
     }
 
-    // Scan into the existing bounded staging area. Never checkpoint an
-    // incomplete transaction or a prefix of an unsupported transaction chain.
-    fn replay(&mut self, j: Journal, start: u32, sb: &[u8; SECTOR_SIZE]) -> Result<(), VfsError> {
+    // Keep references into the immutable log until we know the commit boundary.
+    // No home sector is written until the entire supported chain validates.
+    fn replay(
+        &mut self,
+        j: &mut Journal,
+        start: u32,
+        sb: &[u8; SECTOR_SIZE],
+    ) -> Result<(), VfsError> {
         let size = self.layout.block_size as usize;
         let mut desc = [0; MAX_BLOCK];
-        let mut buf = [0; MAX_BLOCK];
-        let data = &mut buf[..size];
-        self.read_at(self.layout.block_offset(j.base + start), &mut desc[..size])?;
-        if get(&desc, 0) != MAGIC || get(&desc, 8) != j.sequence {
-            return Ok(());
-        }
-        if get(&desc, 4) != DESCRIPTOR {
-            return Err(VfsError::Unsupported);
-        }
-        let mut pos = j.advance(start);
-        let mut at = 12;
+        let mut records = Vec::new();
+        let limit = super::MAX_STAGED_SECTORS / (size / SECTOR_SIZE);
+        records
+            .try_reserve_exact(limit)
+            .map_err(|_| VfsError::NoSpace)?;
+        let mut committed = 0;
+        let mut pos = start;
+        let mut sequence = j.sequence;
+        // Bound the walk to one revolution even for a malformed ring.
+        let mut remaining = j.blocks - 1;
         loop {
-            if at + 8 > size || pos == start {
+            if remaining == 0 {
                 return Err(BAD);
             }
-            let target = get(&desc, at);
-            let flags = get(&desc, at + 4);
-            if flags & !(ESCAPE | SAME_UUID | LAST) != 0
-                || target < self.layout.first_block
-                || target >= self.layout.blocks
-                || j.contains(target)
-            {
-                return Err(BAD);
+            self.read_at(self.layout.block_offset(j.base + pos), &mut desc[..size])?;
+            if get(&desc, 0) != MAGIC || get(&desc, 8) != sequence {
+                break;
             }
-            at += 8;
-            if flags & SAME_UUID == 0 {
-                if at + 16 > size || (desc[at..at + 16] != j.uuid && desc[at..at + 16] != [0; 16]) {
+            remaining -= 1;
+            pos = j.advance(pos);
+            // checkpoint advances past the last observed transaction, including
+            // an incomplete tail whose sequence must not be reused.
+            j.sequence = sequence;
+            match get(&desc, 4) {
+                COMMIT => {
+                    committed = records.len();
+                    sequence = sequence.wrapping_add(1);
+                    continue;
+                }
+                DESCRIPTOR => {}
+                _ => return Err(VfsError::Unsupported),
+            }
+            let mut at = 12;
+            loop {
+                if at + 8 > size || remaining == 0 {
                     return Err(BAD);
                 }
-                at += 16;
+                if records.len() == limit {
+                    return Err(VfsError::NoSpace);
+                }
+                let target = get(&desc, at);
+                let flags = get(&desc, at + 4);
+                if flags & !(ESCAPE | SAME_UUID | LAST) != 0
+                    || target < self.layout.first_block
+                    || target >= self.layout.blocks
+                    || j.contains(target)
+                {
+                    return Err(BAD);
+                }
+                at += 8;
+                if flags & SAME_UUID == 0 {
+                    if at + 16 > size
+                        || (desc[at..at + 16] != j.uuid && desc[at..at + 16] != [0; 16])
+                    {
+                        return Err(BAD);
+                    }
+                    at += 16;
+                }
+                records.push((target, pos, flags));
+                remaining -= 1;
+                pos = j.advance(pos);
+                if flags & LAST != 0 {
+                    break;
+                }
             }
+        }
+        let mut buf = [0; MAX_BLOCK];
+        let data = &mut buf[..size];
+        for &(target, pos, flags) in &records[..committed] {
             self.read_at(self.layout.block_offset(j.base + pos), data)?;
             if flags & ESCAPE != 0 {
                 put(data, 0, MAGIC);
@@ -193,22 +236,6 @@ impl Ext2 {
             } else {
                 self.stage_at(self.layout.block_offset(target), data)?;
             }
-            pos = j.advance(pos);
-            if flags & LAST != 0 {
-                break;
-            }
-        }
-        self.read_at(self.layout.block_offset(j.base + pos), data)?;
-        if get(data, 0) != MAGIC || get(data, 8) != j.sequence {
-            self.staged.clear();
-            return Ok(());
-        }
-        if get(data, 4) != COMMIT {
-            return Err(VfsError::Unsupported);
-        }
-        self.read_at(self.layout.block_offset(j.base + j.advance(pos)), data)?;
-        if get(data, 0) == MAGIC && get(data, 8) == j.sequence.wrapping_add(1) {
-            return Err(VfsError::Unsupported);
         }
         Ok(())
     }

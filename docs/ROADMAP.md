@@ -30,8 +30,8 @@
    root and tmpfs/devfs/procfs/sysfs are in place. FAT32 data volumes support
    reads, writes and VFAT names. Classic ext2 data volumes support sparse files,
    ownership and read/write operations. Experimental ext4 volumes support
-   inline extents and single-transaction JBD2 replay. External extent trees,
-   metadata checksums, 64-bit group descriptors, broader journal recovery,
+   inline extents and bounded multi-transaction JBD2 replay. External extent trees,
+   metadata checksums, 64-bit group descriptors, JBD2 revokes and checksums,
    GenericFS scaling, page cache/writeback and more block transports remain
    future work.
 8. User environment: shell, utilities, IPC and system services.

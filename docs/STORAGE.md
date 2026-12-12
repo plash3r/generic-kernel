@@ -79,11 +79,12 @@ This profile uses linear directories, 1, 2 or 4 KiB blocks and a single
 contiguous internal journal in inode 8. The driver logs full blocks before
 publishing the transaction, writes the home sectors, advances the sequence
 and clears the recovery flag. On mount it stages a committed transaction
-before applying it. A missing commit discards the pending data. Replay
-supports JBD2 v2 with 32-bit tags, escape handling, wraparound and a single
-descriptor. It rejects chains, revokes, optional journal features and
-superblock changes beyond free counts in the first sector. Each transaction
-must fit one descriptor and 256 KiB of full blocks.
+before applying it. A missing commit discards only the unfinished tail. Replay
+supports JBD2 v2 with 32-bit tags, escape handling, wraparound and chains
+of transactions with multiple descriptors. It rejects revokes, optional journal features and
+superblock changes beyond free counts in the first sector. The entire replay scan
+is limited to 256 KiB of logged payloads and one ring traversal. Generic
+writes one descriptor per transaction.
 
 This is for disposable test volumes. The synchronous device interface has
 no explicit cache flush barrier, so physical power-loss durability is
@@ -91,7 +92,7 @@ unverified. Default modern ext4 features such as metadata checksums, flex_bg
 and 64-bit descriptors are unsupported. Use Linux tools for those volumes.
 
 Run `bash tests/ext4_smoke.sh` after the smoke build. The test puts the
-expected marker only in a debugfs journal transaction, boots twice, checks
+expected marker only in the second debugfs transaction, boots twice, checks
 the second boot leaves the image unchanged, exports the guest file and
 runs `e2fsck -fn` for each block size.
 
